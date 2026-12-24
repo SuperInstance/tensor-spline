@@ -11,6 +11,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   functions and the saved weights are the same; outputs can differ in the last few digits of a `float32`.
 - With `basis="bspline"`, `forward` applies the three small factors in turn and never writes out the weight matrix.
 
+## [1.0.1]
+
+### Fixed
+- Package metadata carried no project links; they now point at SuperInstance/tensor-spline.
+- `numpy` and `scipy` are declared as dependencies (1.0.0 imported with a NumPy warning in a clean environment).
+
 ## [1.0.0] - 2025-05-20
 
 ### Added
