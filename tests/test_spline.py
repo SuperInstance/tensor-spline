@@ -1,5 +1,7 @@
 """Tests for tensor_spline.spline — EisensteinLattice, SplineLinear, inject_spline."""
 
+import math
+
 import pytest
 import torch
 from tensor_spline.spline import EisensteinLattice, SplineLinear
@@ -70,3 +72,51 @@ class TestInjectSpline:
         inject_spline(model, n_control_points=4)
         has_spline = any(isinstance(m, SplineLinear) for m in model.modules())
         assert has_spline
+
+
+class TestSeparableBases:
+    """The factored bases against the formulas they came from."""
+
+    SHAPES = [(1, 1, 2), (1, 9, 5), (33, 20, 7), (40, 64, 16)]
+
+    @staticmethod
+    def _points(layer):
+        return layer._grid_positions, layer._lattice_pos
+
+    @pytest.mark.parametrize("inp, out, n", SHAPES)
+    def test_bspline_is_grid_sample(self, inp, out, n):
+        layer = SplineLinear(inp, out, n, basis="bspline")
+        k = math.ceil(math.sqrt(n))
+        grid = torch.nn.functional.pad(layer.control_values, (0, k * k - n)).reshape(1, 1, k, k)
+        want = torch.nn.functional.grid_sample(
+            grid, layer._grid_positions.reshape(1, out, inp, 2),
+            mode="bicubic", padding_mode="border", align_corners=True,
+        )[0, 0]
+        torch.testing.assert_close(layer._materialize(), want, atol=1e-5, rtol=1e-4)
+        x = torch.randn(2, 3, inp)
+        torch.testing.assert_close(
+            layer(x), torch.nn.functional.linear(x, want, layer.bias), atol=1e-4, rtol=1e-4
+        )
+
+    @pytest.mark.parametrize("inp, out, n", SHAPES)
+    @pytest.mark.parametrize("log_bandwidth", [-1.5, 0.0, 1.0])
+    def test_gaussian_is_the_radial_formula(self, inp, out, n, log_bandwidth):
+        layer = SplineLinear(inp, out, n, basis="gaussian")
+        with torch.no_grad():
+            layer.log_bandwidth.fill_(log_bandwidth)
+        kernel = torch.exp(-torch.cdist(*self._points(layer)) ** 2 / (2 * math.exp(log_bandwidth) ** 2))
+        want = (kernel / (kernel.sum(1, keepdim=True) + 1e-8)) @ layer.control_values
+        torch.testing.assert_close(layer._materialize(), want.reshape(out, inp), atol=1e-4, rtol=1e-3)
+
+    @pytest.mark.parametrize("inp, out, n", SHAPES)
+    def test_eisenstein_is_inverse_square_distance(self, inp, out, n):
+        layer = SplineLinear(inp, out, n)
+        kernel = 1 / (torch.cdist(*self._points(layer)) ** 2 + 1e-6)
+        want = (kernel / kernel.sum(1, keepdim=True)) @ layer.control_values
+        torch.testing.assert_close(layer._materialize(), want.reshape(out, inp), atol=1e-4, rtol=1e-3)
+
+    @pytest.mark.parametrize("basis", ["eisenstein", "gaussian", "bspline"])
+    def test_saved_weights_have_the_same_names(self, basis):
+        names = set(SplineLinear(8, 6, 4, basis=basis).state_dict())
+        extra = {"eisenstein": {"_lattice_pos"}, "gaussian": {"_lattice_pos", "log_bandwidth"}, "bspline": set()}
+        assert names == {"control_values", "bias", "_grid_positions"} | extra[basis]
