@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Changed
+- `SplineLinear` computes its bases from one line of rows and one of columns, not from every weight position. The
+  functions and the saved weights are the same; outputs can differ in the last few digits of a `float32`.
+- With `basis="bspline"`, `forward` applies the three small factors in turn and never writes out the weight matrix.
+
 ## [1.0.1]
 
 ### Fixed

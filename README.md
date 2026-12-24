@@ -57,7 +57,7 @@ Three basis functions are available:
 | Basis | How it works | Best for |
 |-------|-------------|----------|
 | `eisenstein` | Inverse-distance² on hexagonal lattice | General use |
-| `bspline` | Bicubic B-spline via `grid_sample` | Strong locality |
+| `bspline` | Bicubic interpolation, applied in factors | Strong locality; the fastest |
 | `gaussian` | RBF with learned bandwidth σ | Adaptive smoothness |
 
 ## Install and use

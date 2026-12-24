@@ -181,9 +181,8 @@ class SplineLinear(nn.Module):
     """
     Drop-in replacement for ``nn.Linear`` with lattice-parameterised weights.
 
-    The full weight matrix W (shape ``out_features × in_features``) is
-    re-materialised from control-point scalar values on every forward
-    pass. Gradients flow back through the interpolation to the control
+    The weight matrix W (shape ``out_features × in_features``) is defined
+    by the control-point scalar values on every forward pass. Gradients flow back through the interpolation to the control
     points via standard autograd — the optimizer only updates
     ``n_control_points`` scalars instead of ``out × in`` independent
     weights.
@@ -199,7 +198,7 @@ class SplineLinear(nn.Module):
             W(p) = Σ_k c_k · d_k⁻² / Σ_k d_k⁻²,   d_k = ||p − L_k|| + ε
 
     ``"bspline"``
-        Bicubic B-spline via ``torch.nn.functional.grid_sample``. Control
+        Bicubic interpolation, as ``torch.nn.functional.grid_sample``. Control
         points are arranged on a regular K×K grid (K = ⌈√n_control_points⌉)
         and sampled at each weight position. Excellent locality: each
         weight element is only affected by its 4×4 neighbourhood.
@@ -300,6 +299,29 @@ class SplineLinear(nn.Module):
             torch.stack([grid_x.flatten(), grid_y.flatten()], dim=1),
         )
 
+        # Each basis below splits into a part along the rows and a part along
+        # the columns, so it needs only these two lines of the grid. They are
+        # rebuilt from the sizes, and so are not saved with the weights.
+        if basis == "bspline":
+            self.register_buffer(
+                "_row_basis", self._cubic_basis(row_coords, self._grid_k), persistent=False
+            )
+            self.register_buffer(
+                "_col_basis", self._cubic_basis(col_coords, self._grid_k), persistent=False
+            )
+        else:
+            # Squared distance to each control point, along one axis.
+            self.register_buffer(
+                "_row_dist_sq",
+                (row_coords[:, None] - self._lattice_pos[:, 1]) ** 2,
+                persistent=False,
+            )
+            self.register_buffer(
+                "_col_dist_sq",
+                (col_coords[:, None] - self._lattice_pos[:, 0]) ** 2,
+                persistent=False,
+            )
+
         # ---- Optional bias -----------------------------------------------
         if bias:
             self.bias = nn.Parameter(torch.zeros(out_features))
@@ -319,13 +341,10 @@ class SplineLinear(nn.Module):
             on the same device as ``control_values``.
         """
         if self.basis == "eisenstein":
-            w_flat = self._basis_eisenstein()
-        elif self.basis == "bspline":
-            w_flat = self._basis_bspline()
-        else:
-            w_flat = self._basis_gaussian()
-
-        return w_flat.reshape(self.out_features, self.in_features)
+            return self._basis_eisenstein()
+        if self.basis == "bspline":
+            return self._row_basis @ self._control_grid() @ self._col_basis.T
+        return self._basis_gaussian()
 
     def _basis_eisenstein(self) -> torch.Tensor:
         """
@@ -334,53 +353,33 @@ class SplineLinear(nn.Module):
         The kernel ``d^{-2}`` gives strong locality (nearby control points
         dominate) while remaining smooth everywhere. A small ε prevents
         division by zero if a weight position coincides with a lattice point.
+        """
+        # d² = dx² + dy², so no square root is needed only to undo it.
+        kernel = 1.0 / (self._row_dist_sq[:, None] + self._col_dist_sq[None] + 1e-6)
+        return (kernel @ self.control_values) / kernel.sum(dim=2)
+
+    @staticmethod
+    def _cubic_basis(coords: torch.Tensor, k: int) -> torch.Tensor:
+        """
+        How much each of *k* evenly spaced knots counts at each coordinate.
+
+        This is ``F.grid_sample``'s bicubic kernel along one axis, read off
+        by sampling *k* columns that are 1 at one knot and 0 at the others.
 
         Returns:
-            Flat tensor of shape ``(out_features * in_features,)``.
+            Tensor of shape ``(len(coords), k)``.
         """
-        # dists: (out * in, n_cp)
-        dists = torch.cdist(self._grid_positions, self._lattice_pos)
-        kernel = 1.0 / (dists.pow(2) + 1e-6)
-        kernel = kernel / kernel.sum(dim=1, keepdim=True)
-        return kernel @ self.control_values   # (out * in,)
-
-    def _basis_bspline(self) -> torch.Tensor:
-        """
-        Bicubic B-spline interpolation via ``F.grid_sample``.
-
-        ``control_values`` are reshaped to a ``(1, 1, K, K)`` grid and
-        sampled at every weight-element position using PyTorch's built-in
-        bicubic kernel. ``grid_sample`` is differentiable w.r.t. the
-        input image (not the grid), so gradients flow cleanly to
-        ``control_values``. If ``n_control_points < K²`` the extra slots
-        are zero-padded.
-
-        Returns:
-            Flat tensor of shape ``(out_features * in_features,)``.
-        """
-        k = self._grid_k
-        pad = k * k - self.n_control_points
-        ctrl = self.control_values
-        if pad > 0:
-            ctrl = F.pad(ctrl, (0, pad))           # (K²,)
-
-        # grid_sample input shape: (N=1, C=1, H=K, W=K)
-        ctrl_grid = ctrl.reshape(1, 1, k, k)
-
-        # grid_sample grid shape: (N=1, H_out=1, W_out=out*in, 2)
-        # Values must be in [-1, 1] — our _grid_positions already are.
-        n_pts = self._grid_positions.shape[0]
-        sample_grid = self._grid_positions.reshape(1, 1, n_pts, 2)
-
+        knots = torch.eye(k, dtype=coords.dtype, device=coords.device).reshape(1, k, k, 1)
+        where = torch.stack([torch.zeros_like(coords), coords], dim=1).reshape(1, -1, 1, 2)
         sampled = F.grid_sample(
-            ctrl_grid,
-            sample_grid,
-            mode="bicubic",
-            padding_mode="border",
-            align_corners=True,
-        )  # (1, 1, 1, out * in)
+            knots, where, mode="bicubic", padding_mode="border", align_corners=True
+        )  # (1, k, len(coords), 1)
+        return sampled[0, :, :, 0].T.contiguous()
 
-        return sampled.reshape(-1)               # (out * in,)
+    def _control_grid(self) -> torch.Tensor:
+        """The control values on their K×K grid; unused places are zero."""
+        k = self._grid_k
+        return F.pad(self.control_values, (0, k * k - self.n_control_points)).reshape(k, k)
 
     def _basis_gaussian(self) -> torch.Tensor:
         """
@@ -391,16 +390,14 @@ class SplineLinear(nn.Module):
         small σ gives locally precise weights. The ``clamp(min=1e-3)``
         prevents σ from collapsing to zero during training.
 
-        Returns:
-            Flat tensor of shape ``(out_features * in_features,)``.
+        A Gaussian of dx² + dy² is a Gaussian of dx² times one of dy², so
+        the exponentials are taken along the edges of the matrix only.
         """
         sigma = self.log_bandwidth.exp().clamp(min=1e-3)
-        dists_sq = torch.cdist(
-            self._grid_positions, self._lattice_pos
-        ).pow(2)                                 # (out * in, n_cp)
-        kernel = torch.exp(-dists_sq / (2.0 * sigma ** 2))
-        kernel = kernel / (kernel.sum(dim=1, keepdim=True) + 1e-8)
-        return kernel @ self.control_values      # (out * in,)
+        scale = -1.0 / (2.0 * sigma ** 2)
+        rows = torch.exp(self._row_dist_sq * scale)   # (out, n_cp)
+        cols = torch.exp(self._col_dist_sq * scale)   # (in, n_cp)
+        return ((rows * self.control_values) @ cols.T) / (rows @ cols.T + 1e-8)
 
     # ------------------------------------------------------------------
     # nn.Module interface
@@ -408,7 +405,12 @@ class SplineLinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
-        Materialise the weight matrix, then apply the linear transform.
+        Apply the linear transform.
+
+        A B-spline's weight matrix is ``rows @ control @ cols.T`` with only
+        K columns in the middle, so it is applied one factor at a time and
+        never written out. The other two bases divide each weight by its own
+        total, which does not factor, so their matrix is materialised.
 
         Args:
             x: Input tensor of shape ``(*, in_features)``.
@@ -416,8 +418,10 @@ class SplineLinear(nn.Module):
         Returns:
             Output tensor of shape ``(*, out_features)``.
         """
-        W = self._materialize()
-        return F.linear(x, W, self.bias)
+        if self.basis == "bspline":
+            squeezed = x @ self._col_basis @ self._control_grid().T
+            return F.linear(squeezed, self._row_basis, self.bias)
+        return F.linear(x, self._materialize(), self.bias)
 
     def num_trainable_params(self) -> int:
         """Total number of parameters that receive gradients."""
