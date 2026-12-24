@@ -112,13 +112,9 @@ print(lattice.positions()[0])             # tensor([0., 0.])
 ```python
 from tensor_spline import recommend_variant
 
-# Task-aware recommendation
-rec = recommend_variant(
-    param_budget=1024,      # max trainable params per layer
-    task="classification",  # classification vs generation vs embedding
-    model_size="small",     # small, medium, large
-)
-print(rec["variant"], rec["reason"])
+# Task-aware recommendation: pass a description, get "spline" or "lowrank"
+print(recommend_variant("detect drift in sensor data"))   # spline
+print(recommend_variant("classify documents by topic"))   # lowrank
 ```
 
 ## Why does this work?
