@@ -102,6 +102,8 @@ print(lattice.positions().shape)          # torch.Size([7, 2])
 print(lattice.positions()[0])             # tensor([0., 0.])
 ```
 
+Other shapes have been tried, in two and three dimensions. [docs/SHAPES.md](docs/SHAPES.md) says how they did, and why a layer that was trained the usual way cannot be turned into a spline afterwards.
+
 ## Hierarchical and low-rank variants
 
 `tensor-spline` includes two additional compression strategies:
