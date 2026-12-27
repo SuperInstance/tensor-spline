@@ -7,6 +7,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning follows the Python semantic versioning rules: the public API of v1.x
 keeps working in v2.x, and the new features are additive.
 
+## [2.0.2] — 2026-12-27
+
+### Fixed
+
+- `tensor_spline.__version__` was a string written by hand, so the published
+  2.0.1 reported itself as 2.0.0. It now comes from the installed
+  distribution metadata, and a new test checks that the metadata, the module
+  and `pyproject.toml` all agree, so a forgotten version bump fails the
+  build instead of shipping.
+
 ## [2.0.1] — 2026-12-27
 
 ### Fixed
