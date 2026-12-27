@@ -247,11 +247,6 @@ class SplineLinear {
     compressionRatio() {
         return this.numEquivalentDenseParams() / Math.max(this.numTrainableParams(), 1);
     }
-
-    /** Human-readable representation */
-    toString() {
-        return `SplineLinear(${this.inFeatures}→${this.outFeatures}, knots=${this.nControlPoints}, params=${this.numTrainableParams()})`;
-    }
     // --- Basis implementations ---
     _basisEisenstein(wFlat) {
         const nPts = this._gridPositions.length;

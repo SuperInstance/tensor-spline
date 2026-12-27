@@ -1,8 +1,8 @@
 """Tests for tensor_spline.low_rank — LowRankLinear, LowRankClassifier."""
 
-import pytest
 import torch
-from tensor_spline.low_rank import LowRankLinear, LowRankClassifier
+
+from tensor_spline.low_rank import LowRankClassifier, LowRankLinear
 
 
 class TestLowRankLinear:

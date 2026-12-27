@@ -4,6 +4,7 @@ import math
 
 import pytest
 import torch
+
 from tensor_spline.spline import EisensteinLattice, SplineLinear
 
 
@@ -31,6 +32,18 @@ class TestEisensteinLattice:
     def test_large_lattice(self):
         lattice = EisensteinLattice(64)
         assert lattice.positions().shape == (64, 2)
+
+    def test_nearest_k_accepts_a_plain_sequence(self):
+        lattice = EisensteinLattice(7)
+        from_list = lattice.nearest_k([0.0, 0.0], k=4)
+        from_tensor = lattice.nearest_k(torch.tensor([0.0, 0.0]), k=4)
+        assert torch.equal(from_list[1], from_tensor[1])
+        assert torch.allclose(from_list[0], from_tensor[0])
+
+    def test_nearest_k_rejects_the_wrong_number_of_coordinates(self):
+        lattice = EisensteinLattice(7)
+        with pytest.raises(ValueError, match="2 coordinates"):
+            lattice.nearest_k([1.0, 2.0, 3.0])
 
 
 class TestSplineLinear:
@@ -104,19 +117,29 @@ class TestSeparableBases:
         layer = SplineLinear(inp, out, n, basis="gaussian")
         with torch.no_grad():
             layer.log_bandwidth.fill_(log_bandwidth)
-        kernel = torch.exp(-torch.cdist(*self._points(layer)) ** 2 / (2 * math.exp(log_bandwidth) ** 2))
+        kernel = torch.exp(
+            -torch.cdist(*self._points(layer)) ** 2 / (2 * math.exp(log_bandwidth) ** 2)
+        )
         want = (kernel / (kernel.sum(1, keepdim=True) + 1e-8)) @ layer.control_values
-        torch.testing.assert_close(layer._materialize(), want.reshape(out, inp), atol=1e-4, rtol=1e-3)
+        torch.testing.assert_close(
+            layer._materialize(), want.reshape(out, inp), atol=1e-4, rtol=1e-3
+        )
 
     @pytest.mark.parametrize("inp, out, n", SHAPES)
     def test_eisenstein_is_inverse_square_distance(self, inp, out, n):
         layer = SplineLinear(inp, out, n)
         kernel = 1 / (torch.cdist(*self._points(layer)) ** 2 + 1e-6)
         want = (kernel / kernel.sum(1, keepdim=True)) @ layer.control_values
-        torch.testing.assert_close(layer._materialize(), want.reshape(out, inp), atol=1e-4, rtol=1e-3)
+        torch.testing.assert_close(
+            layer._materialize(), want.reshape(out, inp), atol=1e-4, rtol=1e-3
+        )
 
     @pytest.mark.parametrize("basis", ["eisenstein", "gaussian", "bspline"])
     def test_saved_weights_have_the_same_names(self, basis):
         names = set(SplineLinear(8, 6, 4, basis=basis).state_dict())
-        extra = {"eisenstein": {"_lattice_pos"}, "gaussian": {"_lattice_pos", "log_bandwidth"}, "bspline": set()}
+        extra = {
+            "eisenstein": {"_lattice_pos"},
+            "gaussian": {"_lattice_pos", "log_bandwidth"},
+            "bspline": set(),
+        }
         assert names == {"control_values", "bias", "_grid_positions"} | extra[basis]

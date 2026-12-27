@@ -26,16 +26,91 @@ jobs:
       - name: Test
         run: pytest -v
 
+  # The core package must depend on torch alone. numpy and scipy are only
+  # needed by the optional tensor_spline.spline_nd module, and the wheel must
+  # not carry them.
+  core-is-torch-only:
+    name: Core dependency is torch alone
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install torch and the package, without the extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch
+          pip install --no-deps .
+      - name: The core must import and run without numpy or scipy
+        run: |
+          python - <<'PY'
+          import sys
+
+          class Blocker:
+              def find_module(self, name, path=None):
+                  if name.split(".")[0] in ("numpy", "scipy"):
+                      raise ImportError("blocked: " + name)
+
+          sys.meta_path.insert(0, Blocker())
+
+          import torch
+          from tensor_spline import SplineLinear, SplineLoRALinear
+
+          layer = SplineLinear(16, 8, n_control_points=4)
+          assert tuple(layer(torch.randn(2, 16)).shape) == (2, 8)
+
+          adapter = SplineLoRALinear(torch.nn.Linear(16, 8), n_control_points=4)
+          assert tuple(adapter(torch.randn(2, 16)).shape) == (2, 8)
+
+          print("the core imports and runs without numpy or scipy")
+          PY
+      - name: The wheel must not carry the test modules
+        run: |
+          python - <<'PY'
+          import glob
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+
+          with tempfile.TemporaryDirectory() as tmp:
+              subprocess.run(
+                  [sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", tmp, "."],
+                  check=True,
+              )
+              wheel = glob.glob(tmp + "/*.whl")[0]
+              names = zipfile.ZipFile(wheel).namelist()
+          bad = [n for n in names if "/tests/" in n]
+          assert not bad, "the wheel ships test modules: " + ", ".join(bad)
+          assert any(n.endswith("py.typed") for n in names), "py.typed is missing"
+          print("wheel contents are clean")
+          PY
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python -m pip install --upgrade pip ruff
+      - name: Ruff
+        run: ruff check tensor_spline/ tests/
+
   npm:
+    name: npm package
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
-      - name: Build npm package
+          node-version: "22"
+      - name: Build and test the npm package
         run: |
           cd npm
           npm install
+          npm run build
           npm test
-        continue-on-error: true

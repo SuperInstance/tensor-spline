@@ -23,3 +23,22 @@ Rows and columns of such a layer are in no order, so neighbours have no reason t
 - A function of six variables does not survive projection to three. On average 69% of the variance was lost.
 
 **If the aim is fewer bits and not fewer numbers**, look at E8. Two bits a weight gave a quarter less error than the best scalar choice, though on our small network no better accuracy. QuIP# ([arXiv:2402.04396](https://arxiv.org/abs/2402.04396)) does this for large models.
+
+## v2: what changed about converting a trained layer
+
+Version 2.0.0 adds two ways to use a spline on a layer that was trained densely, and one measurement that keeps the conclusion above honest.
+
+**The reordering step.** `SplineLinear.from_pretrained` fits the control points by least squares, and also fits a row/column reordering derived from the leading singular vectors of the weight matrix: rows that behave alike are sorted next to each other, so local patches have a chance to emerge. The permutation is stored with the layer and applied transparently.
+
+It helps a little, and it is not a rescue. On a 24x16 layer with 16 control points, measured on this repository's own test fixtures:
+
+| Fit | Reconstruction error | As a share of the weight variance |
+|---|---|---|
+| No reordering | 0.00519 | 0.995 |
+| Spectral reordering | 0.00503 | 0.963 |
+
+A share of 0.963 means the spline explains 96.3% of the variance *less* than the mean would — the fit is barely better than predicting the mean, and the reordering bought 3 percentage points. That is the same story the table above tells, in the form the library reports it. `fit_report` gives these numbers for whatever layer you point it at, so you can see for yourself instead of taking a claim.
+
+**The adapter form.** `SplineLoRALinear` splits the job in two: the frozen base weight `W₀` keeps whatever structure it has, and the trainable part is a spline update `Δ`, `W = W₀ + scale · Δ`. The update starts at exactly zero, so the adapted model is the base model until the first optimizer step, and nothing about the pretrained layer has to be true for the spline to be useful. This is the form to reach for when the layer is pretrained, and the form the benchmarks compare against a standard low-rank adapter.
+
+**What did not change.** A spline is still a statement about neighbours, and a trained dense layer still has no neighbours worth the name. If you want fewer numbers in a trained layer, compare the spline against a low-rank factorisation of the same size: the table above has a rank-4 factorisation at 47.8% of the energy against the spline's 2.02%.

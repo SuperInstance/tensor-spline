@@ -16,21 +16,22 @@ Low-rank is better for tasks needing sharp decision boundaries.
 Use the right tool for the right task.
 """
 
+from dataclasses import dataclass
+from typing import Dict, List, Optional
+
 import torch
 import torch.nn as nn
-from typing import Optional, List, Dict
-from dataclasses import dataclass
 
 
 class LowRankLinear(nn.Module):
     """
     Low-rank factorized linear layer: W ≈ U @ V + bias.
-    
+
     Params: in_features * rank + rank * out_features (+ out_features bias)
     Compression: (in * out) / (in * rank + rank * out)
     For 512×512 at rank 16: 262,144 → 16,384 (16:1)
     """
-    
+
     def __init__(
         self,
         in_features: int,
@@ -38,7 +39,7 @@ class LowRankLinear(nn.Module):
         rank: int = 16,
         bias: bool = True,
         init_scale: float = 0.01,
-    ):
+    ) -> None:
         super().__init__()
         if in_features < 1:
             raise ValueError(f"in_features must be >= 1, got {in_features}")
@@ -53,35 +54,35 @@ class LowRankLinear(nn.Module):
 
         self.U = nn.Parameter(torch.randn(in_features, rank) * init_scale)
         self.V = nn.Parameter(torch.randn(rank, out_features) * init_scale)
-        
+
         if bias:
             self.bias = nn.Parameter(torch.zeros(out_features))
         else:
             self.register_parameter('bias', None)
-    
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x @ self.U @ self.V + (self.bias if self.bias is not None else 0)
-    
+
     def num_low_rank_params(self) -> int:
         count = self.U.numel() + self.V.numel()
         if self.bias is not None:
             count += self.bias.numel()
         return count
-    
+
     def num_equivalent_dense_params(self) -> int:
         count = self.in_features * self.out_features
         if self.bias is not None:
             count += self.out_features
         return count
-    
+
     def compression_ratio(self) -> float:
         return self.num_equivalent_dense_params() / max(self.num_low_rank_params(), 1)
 
 
 class LowRankClassifier(nn.Module):
     """Classifier using low-rank layers."""
-    
-    def __init__(self, input_dim: int, hidden: int, num_classes: int, rank: int = 16):
+
+    def __init__(self, input_dim: int, hidden: int, num_classes: int, rank: int = 16) -> None:
         super().__init__()
         self.W_query = LowRankLinear(input_dim, hidden, rank=rank)
         self.W_value = LowRankLinear(hidden, hidden, rank=rank)
@@ -164,16 +165,16 @@ VARIANT_GUIDE = {
 def recommend_variant(task_description: str) -> str:
     """Recommend the best variant based on task characteristics."""
     desc = task_description.lower()
-    
+
     # Smooth/continuous tasks → spline
     smooth_keywords = ["drift", "sensor", "continuous", "regression", "smooth", "anomaly", "signal"]
     if any(kw in desc for kw in smooth_keywords):
         return "spline"
-    
+
     # Categorical/classification → low-rank
     sharp_keywords = ["classify", "detect", "intent", "topic", "priority", "category"]
     if any(kw in desc for kw in sharp_keywords):
         return "lowrank"
-    
+
     # Default to low-rank for unknown tasks
     return "lowrank"
