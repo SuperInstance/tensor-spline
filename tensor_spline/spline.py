@@ -34,7 +34,7 @@ v2 additions (2026-12-26)
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -150,23 +150,31 @@ class EisensteinLattice:
 
     def nearest_k(
         self,
-        point: torch.Tensor,
+        point: Union[torch.Tensor, Sequence[float]],
         k: int = 4,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Find the k nearest control points to a 2-D query point.
 
         Args:
-            point: Query coordinates, shape ``(2,)``, any device.
+            point: Query coordinates, shape ``(2,)``. A tensor on any device,
+                   or any sequence of two numbers such as ``[0.0, 0.0]``.
             k:     Number of nearest neighbours. Clamped to ``n_points``
                    if larger.
 
         Returns:
             Tuple ``(distances, indices)`` sorted nearest-first, each of
             shape ``(min(k, n_points),)``.
+
+        Raises:
+            ValueError: If ``point`` does not have exactly two coordinates.
         """
-        point = point.to(self._device)
-        dists = torch.norm(self._positions - point, dim=1)   # (n_points,)
+        query = torch.as_tensor(point, dtype=self._positions.dtype, device=self._device)
+        if query.shape != (2,):
+            raise ValueError(
+                f"point must have exactly 2 coordinates, got shape {tuple(query.shape)}"
+            )
+        dists = torch.norm(self._positions - query, dim=1)   # (n_points,)
         k = min(k, self.n_points)
         distances, indices = torch.topk(dists, k, largest=False)
         return distances, indices

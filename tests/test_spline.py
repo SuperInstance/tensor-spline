@@ -33,6 +33,18 @@ class TestEisensteinLattice:
         lattice = EisensteinLattice(64)
         assert lattice.positions().shape == (64, 2)
 
+    def test_nearest_k_accepts_a_plain_sequence(self):
+        lattice = EisensteinLattice(7)
+        from_list = lattice.nearest_k([0.0, 0.0], k=4)
+        from_tensor = lattice.nearest_k(torch.tensor([0.0, 0.0]), k=4)
+        assert torch.equal(from_list[1], from_tensor[1])
+        assert torch.allclose(from_list[0], from_tensor[0])
+
+    def test_nearest_k_rejects_the_wrong_number_of_coordinates(self):
+        lattice = EisensteinLattice(7)
+        with pytest.raises(ValueError, match="2 coordinates"):
+            lattice.nearest_k([1.0, 2.0, 3.0])
+
 
 class TestSplineLinear:
     def test_basic(self):

@@ -15,13 +15,13 @@ pip install "tensor-spline[dev]"        # + pytest
 
 A regular `nn.Linear` stores every weight independently:
 
-```python
+```text
 W[i][j] = learned_float          # 512x512 -> 262,144 numbers
 ```
 
 A `SplineLinear` stores a handful of control points and interpolates:
 
-```python
+```text
 W[i][j] = interpolate(control_points, position(i, j))   # 16 control points + bias
 ```
 
@@ -77,10 +77,22 @@ adapter = SplineLoRALinear(torch.nn.Linear(512, 512), n_control_points=16, alpha
 # Bake it back into a plain nn.Linear for deployment.
 dense = adapter.merge_and_unload()
 
-# Whole model: replace every nn.Linear ...
-model = inject_spline(model, n_control_points=16)
+# A model with the layers worth compressing.
+class Block(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.q_proj = torch.nn.Linear(512, 512)
+        self.v_proj = torch.nn.Linear(512, 512)
 
-# ... or wrap the interesting ones in an adapter.
+    def forward(self, x):
+        return self.q_proj(x) + self.v_proj(x)
+
+# Whole model: replace every nn.Linear. The model is changed in place.
+model = Block()
+inject_spline(model, n_control_points=16)
+
+# ... or wrap the interesting ones in an adapter, leaving the base frozen.
+model = Block()
 report = inject_spline_lora(model, target_modules=["q_proj", "v_proj"])
 print(report.summary())
 ```
@@ -90,7 +102,7 @@ hands the control points out across the layers, choosing a basis per layer and
 printing the plan.
 
 ```python
-inject_spline(model, mode="target_ratio", target_ratio=0.05, auto_basis=True, verbose=True)
+inject_spline(Block(), mode="target_ratio", target_ratio=0.05, auto_basis=True, verbose=True)
 ```
 
 ## Which layer should you use?
@@ -108,8 +120,10 @@ inject_spline(model, mode="target_ratio", target_ratio=0.05, auto_basis=True, ve
 ## Fitting an existing dense layer
 
 ```python
+import torch
 from tensor_spline import SplineLinear
 
+existing_linear = torch.nn.Linear(512, 512)
 layer = SplineLinear.from_pretrained(existing_linear, n_control_points=16)
 print(layer.fit_report)
 ```
@@ -119,7 +133,7 @@ row/column reordering derived from the leading singular vectors (correlated
 neurons end up next to each other, so local patches can emerge). It fits both
 ways, keeps the better one, and reports the real numbers:
 
-```python
+```json
 {
   "mse_direct": 0.00519,            # fitted without reordering
   "mse_permuted": 0.00503,          # fitted with reordering
