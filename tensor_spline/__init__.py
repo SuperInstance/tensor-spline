@@ -59,7 +59,17 @@ __all__ = [
     "__version__",
 ]
 
-__version__ = "2.0.0"
+try:
+    from importlib.metadata import PackageNotFoundError
+    from importlib.metadata import version as _distribution_version
+
+    __version__ = _distribution_version("tensor-spline")
+except PackageNotFoundError:  # pragma: no cover - not installed from a wheel
+    # Running from a source tree with no distribution metadata. The release
+    # version lives in pyproject.toml; tests/test_version.py checks that the
+    # installed metadata and this module agree, so a forgotten bump cannot
+    # ship.
+    __version__ = "0+unknown"
 
 # Auto-register with mesh if plato-core is installed
 try:
