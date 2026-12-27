@@ -7,6 +7,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning follows the Python semantic versioning rules: the public API of v1.x
 keeps working in v2.x, and the new features are additive.
 
+## [2.0.1] — 2026-12-27
+
+### Fixed
+
+- The CI check that the core depends on torch alone was not checking
+  anything. Its blocker defined `find_module`, which Python removed from the
+  finder protocol in 3.12, so numpy was never actually blocked and the check
+  passed for the wrong reason. The blocker now uses `find_spec` and raises
+  `ModuleNotFoundError`, the specific type torch catches when it looks for
+  numpy, and the job asserts that the blocker really blocks before it imports
+  the package.
+- `tensor_spline.spline_nd` raised a bare `ModuleNotFoundError: No module
+  named 'numpy'` when the `nd` extra was missing. It now names the extra, the
+  same way `plot_surface` names the `plot` extra. A new test checks all three
+  messages: `nd`, `plot`, and the core importing with both blocked.
+
 ## [2.0.0] — 2026-12-26
 
 The release that makes the library honest about what a spline is good for, and

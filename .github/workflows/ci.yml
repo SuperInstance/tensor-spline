@@ -47,12 +47,27 @@ jobs:
           python - <<'PY'
           import sys
 
+          # find_spec is the finder protocol Python 3.12 and later use.
+          # find_module was removed in 3.12, so a blocker that only defines
+          # it silently lets numpy through and this check proves nothing.
+          #
+          # The error is a ModuleNotFoundError on purpose: torch catches that
+          # specific type when it looks for numpy, so torch still imports and
+          # only numpy and scipy are missing.
           class Blocker:
-              def find_module(self, name, path=None):
+              def find_spec(self, name, path=None, target=None):
                   if name.split(".")[0] in ("numpy", "scipy"):
-                      raise ImportError("blocked: " + name)
+                      raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+                  return None
 
           sys.meta_path.insert(0, Blocker())
+
+          try:
+              import numpy
+          except ImportError:
+              pass
+          else:
+              raise SystemExit("the blocker did not work: numpy was imported")
 
           import torch
           from tensor_spline import SplineLinear, SplineLoRALinear
