@@ -1306,8 +1306,14 @@ def _plan_control_points(
             dense_total += layer.out_features
 
     budget = max(1.0, ratio * dense_total)
-    bias_total = sum(1 for _, layer in candidates if layer.bias is not None)
-    control_budget = max(float(min_control_points * len(candidates)), budget - bias_total)
+    # The biases are unavoidable: they stay as they are, and the control
+    # points share what is left of the budget.
+    bias_total = sum(
+        layer.out_features for _, layer in candidates if layer.bias is not None
+    )
+    control_budget = max(
+        float(min_control_points * len(candidates)), budget - float(bias_total)
+    )
 
     # Hand the control points out in proportion to sqrt(size): big layers
     # get more, but no layer is starved below the minimum.
@@ -1376,6 +1382,8 @@ def format_injection_table(
     for name, layer in candidates:
         points, basis = plan.get(name, (0, ""))
         dense = layer.in_features * layer.out_features
+        if layer.bias is not None:
+            dense += layer.out_features
         spline = points + (layer.out_features if layer.bias is not None else 0)
         total_dense += dense
         total_spline += spline
