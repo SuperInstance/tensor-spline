@@ -7,10 +7,9 @@ installed distribution metadata, and this test makes sure it agrees with
 ``pyproject.toml`` as well, so a forgotten bump fails the build.
 """
 
+import re
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-
-import tomllib
 
 import tensor_spline
 
@@ -18,8 +17,16 @@ PYPROJECT = Path(__file__).resolve().parent.parent / "pyproject.toml"
 
 
 def _declared_version() -> str:
-    with PYPROJECT.open("rb") as handle:
-        return tomllib.load(handle)["project"]["version"]
+    """The version declared in pyproject.toml.
+
+    tomllib only exists on Python 3.11 and later and the test matrix starts
+    at 3.10, so the one line is read with a regular expression rather than
+    pulling in a TOML parser.
+    """
+    text = PYPROJECT.read_text(encoding="utf-8")
+    match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
+    assert match is not None, "no version found in pyproject.toml"
+    return match.group(1)
 
 
 def test_the_installed_metadata_matches_pyproject():
