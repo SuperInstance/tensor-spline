@@ -39,7 +39,7 @@ class LowRankLinear(nn.Module):
         rank: int = 16,
         bias: bool = True,
         init_scale: float = 0.01,
-    ):
+    ) -> None:
         super().__init__()
         if in_features < 1:
             raise ValueError(f"in_features must be >= 1, got {in_features}")
@@ -82,7 +82,7 @@ class LowRankLinear(nn.Module):
 class LowRankClassifier(nn.Module):
     """Classifier using low-rank layers."""
 
-    def __init__(self, input_dim: int, hidden: int, num_classes: int, rank: int = 16):
+    def __init__(self, input_dim: int, hidden: int, num_classes: int, rank: int = 16) -> None:
         super().__init__()
         self.W_query = LowRankLinear(input_dim, hidden, rank=rank)
         self.W_value = LowRankLinear(hidden, hidden, rank=rank)

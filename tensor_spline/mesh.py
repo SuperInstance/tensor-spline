@@ -1,6 +1,17 @@
 """SuperInstance mesh registration for tensor-spline."""
 
-def register_tensor_spline(registry):
+from typing import Protocol
+
+
+class MeshRegistry(Protocol):
+    """The subset of the SuperInstance mesh registry that tensor-spline uses."""
+
+    def register(self, kind: str, name: str, value: object) -> None:
+        """Register ``value`` under ``kind``/``name``."""
+        ...
+
+
+def register_tensor_spline(registry: MeshRegistry) -> None:
     """Register tensor-spline capabilities with the mesh."""
     from tensor_spline.low_rank import LowRankLinear
     from tensor_spline.spline import SplineLinear

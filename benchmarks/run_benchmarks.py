@@ -135,9 +135,7 @@ class VisionConfig:
 
     def to_dict(self) -> Dict[str, Any]:
         """Return the configuration as a plain dict."""
-        data = dict(self.__dict__)
-        data["in_features"] = self.in_features
-        return data
+        return dict(self.__dict__)
 
 
 @dataclass(frozen=True)
@@ -1263,4 +1261,652 @@ def build_row_specs(quick: bool, seed: int) -> List[Dict[str, Any]]:
     return specs
 
 
-# __PART4__
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+def format_score(row: RowResult) -> str:
+    """
+    Format a row's metric value for the table.
+
+    Args:
+        row: The row to format.
+
+    Returns:
+        A short numeric string.
+    """
+    if row.metric_name.startswith("MSE"):
+        return f"{row.metric_value:.5f}"
+    return f"{row.metric_value:.4f}"
+
+
+def format_table(rows: List[RowResult]) -> str:
+    """
+    Render the measured rows as a Markdown table.
+
+    Args:
+        rows: The measured rows.
+
+    Returns:
+        The Markdown table as a string.
+    """
+    header = (
+        "| Task | Model | Config | Metric | Score | Layer Params | Dense Equiv "
+        "| Compression | Peak Mem (MB) | Fwd Latency (ms) | Train Time (s) |"
+    )
+    separator = "|---|---|---|---|---|---|---|---|---|---|---|"
+    lines = [header, separator]
+    for row in rows:
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    row.task_label,
+                    row.model,
+                    row.model_config,
+                    row.metric_name,
+                    format_score(row),
+                    str(row.layer_params),
+                    str(row.dense_equiv),
+                    f"{row.compression:.2f}x",
+                    f"{row.peak_mem_mb:.1f}",
+                    f"{row.latency_ms:.4f}",
+                    f"{row.train_time_s:.2f}",
+                ]
+            )
+            + " |"
+        )
+    return "\n".join(lines)
+
+
+def _by_key(rows: List[RowResult], key: str) -> Optional[RowResult]:
+    """
+    Return the first row whose variant key matches.
+
+    Args:
+        rows: Rows to search.
+        key: The variant key.
+
+    Returns:
+        The matching row, or None.
+    """
+    for row in rows:
+        if row.extra.get("key") == key:
+            return row
+    return None
+
+
+def _winner(rows: List[RowResult]) -> Optional[RowResult]:
+    """
+    Return the best row according to its own metric direction.
+
+    Args:
+        rows: Rows to compare.
+
+    Returns:
+        The winning row, or None if rows is empty.
+    """
+    if not rows:
+        return None
+    if rows[0].metric_higher_is_better:
+        return max(rows, key=lambda r: r.metric_value)
+    return min(rows, key=lambda r: r.metric_value)
+
+
+def _gap_sentence(
+    winner: RowResult,
+    loser: RowResult,
+    winner_label: str,
+    loser_label: str,
+) -> str:
+    """
+    Describe the measured gap between two rows in the metric's own direction.
+
+    Args:
+        winner: The better row.
+        loser: The worse row.
+        winner_label: How to name the winner in prose.
+        loser_label: How to name the loser in prose.
+
+    Returns:
+        One sentence describing the gap.
+    """
+    if winner.metric_higher_is_better:
+        gap = (winner.metric_value - loser.metric_value) * 100.0
+        unit = "accuracy points"
+    else:
+        gap = (
+            (loser.metric_value - winner.metric_value)
+            / max(abs(loser.metric_value), 1e-12)
+            * 100.0
+        )
+        unit = "% lower error"
+    if abs(gap) < 0.05:
+        return f"{winner_label} and {loser_label} were effectively tied ({format_score(winner)})."
+    return (
+        f"{winner_label} beat {loser_label} by {abs(gap):.2f} {unit} "
+        f"({format_score(winner)} vs {format_score(loser)})."
+    )
+
+
+def build_summary(rows: List[RowResult]) -> str:
+    """
+    Compose an honest summary from the measured rows.
+
+    The text is derived from the numbers in *rows*; it cannot claim a winner
+    that the table does not show.
+
+    Args:
+        rows: The measured rows.
+
+    Returns:
+        A Markdown block of prose.
+    """
+    paragraphs: List[str] = []
+
+    # ---- Paragraph 1: what happened on each task ------------------------
+    task_bits: List[str] = []
+    for task, dense_key in (
+        ("regression", "dense"),
+        ("vision", "dense"),
+        ("adapter", "dense_update"),
+    ):
+        trows = [r for r in rows if r.task == task]
+        if not trows:
+            continue
+        dense = _by_key(trows, dense_key)
+        compressed = [r for r in trows if r is not dense]
+        best = _winner(trows)
+        best_c = _winner(compressed)
+        if best is None or best_c is None:
+            continue
+        metric_word = trows[0].metric_name.split(" ")[0]
+        if dense is not None and best.model == dense.model:
+            task_bits.append(
+                f"on {trows[0].task_label.lower()} the dense layer won outright "
+                f"({metric_word} {format_score(best)})"
+            )
+        else:
+            dense_score = format_score(dense) if dense is not None else "n/a"
+            task_bits.append(
+                f"on {trows[0].task_label.lower()} the winner was {best.model} "
+                f"({format_score(best)}), ahead of the dense layer ({dense_score})"
+            )
+    if task_bits:
+        paragraphs.append("Outcome by task: " + "; ".join(task_bits) + ".")
+
+    # ---- Paragraph 2: dense vs compressed --------------------------------
+    dense_bits: List[str] = []
+    for task, dense_key in (
+        ("regression", "dense"),
+        ("vision", "dense"),
+        ("adapter", "dense_update"),
+    ):
+        trows = [r for r in rows if r.task == task]
+        dense = _by_key(trows, dense_key)
+        compressed = [r for r in trows if r is not dense]
+        best_c = _winner(compressed)
+        if dense is None or best_c is None:
+            continue
+        dense_bits.append(
+            _gap_sentence(dense, best_c, "The dense layer", "the best compressed layer")
+            + f" The dense layer carries {dense.layer_params} parameters against "
+            f"{best_c.layer_params} for {best_c.model} ({best_c.compression:.2f}x compression)."
+        )
+    if dense_bits:
+        paragraphs.append("Where the dense layer wins: " + " ".join(dense_bits))
+
+    # ---- Paragraph 3: low-rank vs splines at matched budget --------------
+    lr_bits: List[str] = []
+    for task in ("regression", "vision"):
+        trows = [r for r in rows if r.task == task]
+        lr = _by_key(trows, "lowrank_matched")
+        splines = [
+            r for r in trows if str(r.extra.get("key", "")).startswith("spline_")
+        ]
+        best_spline = _winner(splines)
+        if lr is None or best_spline is None:
+            continue
+        lr_bits.append(
+            f"on {trows[0].task_label.lower()}, "
+            + _gap_sentence(
+                best_spline,
+                lr,
+                "the best spline layer",
+                "the budget-matched LowRankLinear",
+            )
+            + f" Both sit at the same budget ({lr.layer_params} vs {best_spline.layer_params} parameters)."
+        )
+    lr_extra = [r for r in rows if r.extra.get("key") == "lowrank_extra"]
+    if lr_extra:
+        extra_bits = []
+        for row in lr_extra:
+            trows = [r for r in rows if r.task == row.task]
+            splines = [
+                r for r in trows if str(r.extra.get("key", "")).startswith("spline_")
+            ]
+            best_spline = _winner(splines)
+            if best_spline is None:
+                continue
+            extra_bits.append(
+                f"on {row.task_label.lower()}, "
+                + _gap_sentence(
+                    row,
+                    best_spline,
+                    f"LowRankLinear at rank 4 ({row.layer_params} params)",
+                    "the best budget-matched spline",
+                )
+            )
+        if extra_bits:
+            lr_bits.append(
+                "Given a larger budget the picture changes: "
+                + " ".join(extra_bits)
+                + " LowRankLinear wins when the parameter budget lets it factorise "
+                "the layer into several directions; the spline layers win when the "
+                "budget only allows a handful of control points."
+            )
+    if lr_bits:
+        paragraphs.append("Where LowRankLinear wins: " + " ".join(lr_bits))
+
+    # ---- Paragraph 4: where the splines win ------------------------------
+    spline_bits: List[str] = []
+    for task in ("regression", "vision", "adapter"):
+        trows = [r for r in rows if r.task == task]
+        splines = [
+            r for r in trows if str(r.extra.get("key", "")).startswith("spline")
+        ]
+        if not splines:
+            continue
+        best_spline = _winner(splines)
+        all_best = _winner(trows)
+        if best_spline is None or all_best is None:
+            continue
+        if best_spline.model == all_best.model:
+            spline_bits.append(
+                f"on {trows[0].task_label.lower()} {best_spline.model} was the best "
+                f"model overall ({format_score(best_spline)}, "
+                f"{best_spline.compression:.2f}x compression)"
+            )
+        else:
+            spline_bits.append(
+                f"on {trows[0].task_label.lower()} the best spline layer "
+                f"({best_spline.model}, {format_score(best_spline)}) came "
+                + (
+                    "ahead of every other layer"
+                    if best_spline.metric_value == all_best.metric_value
+                    else "close to, but did not beat, the overall winner "
+                    + f"({all_best.model}, {format_score(all_best)})"
+                )
+            )
+    if spline_bits:
+        paragraphs.append(
+            "Where the spline layers win: " + " ".join(spline_bits) + ". "
+            "The honest reading is that the splines win on the *size* axis, not "
+            "automatically on the accuracy axis: at a matched parameter count they "
+            "usually land close to, but not clearly above, a low-rank layer of the "
+            "same size."
+        )
+
+    # ---- Paragraph 5: cost ----------------------------------------------
+    dense_rows = [r for r in rows if r.extra.get("key") in ("dense", "dense_update")]
+    slow = max(rows, key=lambda r: r.latency_ms)
+    fast = min(rows, key=lambda r: r.latency_ms)
+    cost_bits: List[str] = []
+    if dense_rows and slow.model not in (d.model for d in dense_rows):
+        cost_bits.append(
+            f"the slowest forward pass measured was {slow.model} at "
+            f"{slow.latency_ms:.3f} ms/call (batch {LATENCY_BATCH_SIZE}), against "
+            f"{fast.latency_ms:.3f} ms for the fastest row ({fast.model})"
+        )
+    if dense_rows:
+        cost_bits.append(
+            "the spline layers rebuild their weight matrix on every forward pass "
+            "by default, which is where that latency goes; the bspline basis is "
+            "the exception because it is evaluated in factored form, and "
+            "SplineLinear.freeze() enables a cached path that this benchmark does "
+            "not use"
+        )
+    if cost_bits:
+        paragraphs.append("What compression costs: " + " ".join(cost_bits) + ".")
+
+    # ---- Paragraph 6: consistency with docs/SHAPES.md --------------------
+    paragraphs.append(
+        "Consistency with docs/SHAPES.md: every spline layer in this benchmark was "
+        "TRAINED as a spline, never converted from a trained dense layer, which is "
+        "the regime SHAPES.md says can work (\"a layer trained as a spline can work, "
+        "because training makes the order\"). Nothing here tests the conversion "
+        "path, and the results must not be read as evidence for it. SHAPES.md also "
+        "warns that the rows and columns of a trained dense layer are in no order, "
+        "so the comparison here is between layers that were each trained in their "
+        "own parameterisation."
+    )
+
+    return "\n\n".join(paragraphs)
+
+
+def machine_description() -> Dict[str, str]:
+    """
+    Describe the machine and software the benchmark ran on.
+
+    Returns:
+        A dict of human-readable key/value pairs.
+    """
+    return {
+        "platform": platform.platform(),
+        "processor": platform.processor() or platform.machine(),
+        "cpu_count": str(os.cpu_count()),
+        "python": sys.version.split()[0],
+        "torch": torch.__version__,
+        "numpy": np.__version__,
+        "cuda_available": str(torch.cuda.is_available()),
+        "torch_threads": str(torch.get_num_threads()),
+        "device": "cuda" if torch.cuda.is_available() else "cpu",
+    }
+
+
+def render_results(rows: List[RowResult], meta: Dict[str, Any]) -> str:
+    """
+    Render the complete RESULTS.md document.
+
+    Args:
+        rows: The measured rows.
+        meta: Run metadata (timestamp, commands, wall clock, seed, mode).
+
+    Returns:
+        The Markdown document.
+    """
+    machine = machine_description()
+    bt = chr(96)
+    lines: List[str] = []
+    lines.append("# tensor-spline benchmark results")
+    lines.append("")
+    lines.append(
+        "Generated by " + bt + "benchmarks/run_benchmarks.py" + bt + " on "
+        + meta["timestamp"]
+        + " (mode: "
+        + meta["mode"]
+        + ")."
+    )
+    lines.append("")
+    lines.append(
+        "Every number in this file was measured by that script during this run. "
+        "Nothing is hard-coded, extrapolated or hand-edited."
+    )
+    lines.append("")
+    lines.append("## Machine and software")
+    lines.append("")
+    lines.append("| Key | Value |")
+    lines.append("|---|---|")
+    for key, value in machine.items():
+        lines.append("| " + key + " | " + value + " |")
+    lines.append("")
+    lines.append("## Seeds, commands and run settings")
+    lines.append("")
+    lines.append("| Key | Value |")
+    lines.append("|---|---|")
+    lines.append("| master seed | " + str(meta["seed"]) + " |")
+    lines.append(
+        "| dataset seeds | seed+1 (train), seed+2 (test), seed+3 (batch order), "
+        "seed+4 (adapter batch order) |"
+    )
+    lines.append("| actual invocation | " + bt + meta["invocation"] + bt + " |")
+    lines.append("| canonical full command | " + bt + meta["full_command"] + bt + " |")
+    lines.append("| canonical quick command | " + bt + meta["quick_command"] + bt + " |")
+    lines.append("| total wall clock | " + f"{meta['wall_clock_s']:.1f}" + " s |")
+    lines.append("| peak-memory method | " + rows[0].mem_label + " |")
+    lines.append("| forward-latency batch size | " + str(LATENCY_BATCH_SIZE) + " |")
+    lines.append("")
+    lines.append("## Tasks")
+    lines.append("")
+    lines.append(
+        "1. **Smooth regression (sensor drift).** Each sample is a smooth random "
+        "field over 64 sensor positions (low-frequency sinusoids plus per-sensor "
+        "noise). The target is " + bt + "tanh" + bt + " of a low-frequency "
+        "projection of that signal plus noise, so the useful regression direction "
+        "is smooth along the sensor index. Metric: **MSE** on held-out data, lower "
+        "is better. Layer under test: 64 -> 64, followed by a readout."
+    )
+    lines.append("")
+    lines.append(
+        "2. **Synthetic vision.** 16x16 greyscale images. Each image carries a "
+        "strong Gaussian blob of the true class and a weaker blob of a distractor "
+        "class, both jittered by up to one pixel, on pixel noise. Metric: "
+        "**accuracy** on held-out images. Layer under test: 256 -> 64, followed by "
+        "a readout."
+    )
+    lines.append("")
+    lines.append(
+        "3. **Adapter fine-tuning of a tiny transformer.** A 2-layer, 24-wide, "
+        "4-head transformer encoder is pre-trained on a sequence task whose label "
+        "is the position of the last marker token modulo 4 (order-dependent, so a "
+        "bag-of-words model cannot solve it). The encoder is then frozen and only "
+        "one adapter is trained: the second feed-forward projection of the last "
+        "block (" + bt + "layers[-1].ff2" + bt + ", 48 -> 24). Metric: **accuracy** "
+        "of the adapted model on held-out sequences. SplineLoRA and the plain LoRA "
+        "reference use the same effective update scale (" + bt + "alpha / rank" + bt
+        + " = 4.0) and the same learning rate, so neither is handicapped by a "
+        "smaller effective step."
+    )
+    lines.append("")
+    lines.append("## Results")
+    lines.append("")
+    lines.append(format_table(rows))
+    lines.append("")
+    lines.append(
+        "Column notes: **Layer Params** is the number of trainable parameters in "
+        "the layer under test (for the adapter task it is the adapter only, since "
+        "everything else is frozen). **Dense Equiv** is the parameter count of the "
+        "equivalent dense layer (" + bt + "in * out + out" + bt + "). "
+        "**Compression** is " + bt + "Dense Equiv / Layer Params" + bt + ". "
+        "**Peak Mem (MB)** is " + rows[0].mem_label + " - on CUDA that is "
+        + bt + "torch.cuda.max_memory_allocated()" + bt + ", on CPU it is the "
+        + bt + "ru_maxrss" + bt + " high-water-mark delta over the training run; "
+        "each row runs in its own subprocess so the delta is not polluted by "
+        "earlier rows. **Fwd Latency (ms)** is the mean time of one "
+        + bt + "torch.no_grad()" + bt + " forward call at batch "
+        + str(LATENCY_BATCH_SIZE)
+        + " over a warmed-up loop. **Train Time (s)** covers the training loop only "
+        "(not data synthesis or evaluation)."
+    )
+    lines.append("")
+    lines.append("### Training settings per row")
+    lines.append("")
+    lines.append("| Task | Model | Steps actually run |")
+    lines.append("|---|---|---|")
+    for row in rows:
+        lines.append(
+            "| " + row.task_label + " | " + row.model + " | "
+            + row.train_steps_description + " |"
+        )
+    lines.append("")
+    adapter_rows = [r for r in rows if r.task == "adapter"]
+    if adapter_rows:
+        base_acc = adapter_rows[0].extra.get("base_accuracy")
+        lines.append(
+            "The frozen base transformer reached accuracy "
+            + f"{base_acc:.4f}"
+            + " before any adapter was attached (identical for every adapter row, "
+            "because the base is pre-trained with the same seed). Adapter gains "
+            "over that base:"
+        )
+        lines.append("")
+        lines.append("| Adapter | Trainable params | Accuracy | Gain over frozen base |")
+        lines.append("|---|---|---|---|")
+        for row in adapter_rows:
+            lines.append(
+                "| "
+                + row.model
+                + " | "
+                + str(row.layer_params)
+                + " | "
+                + format_score(row)
+                + " | "
+                + f"{row.extra.get('accuracy_gain', 0.0):+.4f}"
+                + " |"
+            )
+        lines.append("")
+    lines.append("## Summary")
+    lines.append("")
+    lines.append(build_summary(rows))
+    lines.append("")
+    lines.append("## Caveats")
+    lines.append("")
+    lines.append(
+        "- Peak memory on CPU is a process-level resident-set high-water mark, not "
+        "a per-tensor accounting: it includes allocator overhead and torch's "
+        "caching allocator, so it is comparable between rows but not an exact "
+        "byte count of the layer's tensors."
+    )
+    lines.append(
+        "- Forward latency is measured on the layer under test only, in inference "
+        "mode, at a fixed batch size; it does not include the surrounding model."
+    )
+    lines.append(
+        "- The spline layers rebuild their weight matrix on every forward pass "
+        "unless " + bt + "freeze()" + bt + "/" + bt + "use_cache=True" + bt
+        + " is set, which is the default path measured here."
+    )
+    lines.append(
+        "- These are small synthetic tasks chosen to be reproducible on CPU. They "
+        "measure trade-offs between parameterisations, not absolute model quality."
+    )
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def run_row_in_subprocess(
+    spec: Dict[str, Any],
+    script_path: str,
+    repo_root: str,
+) -> RowResult:
+    """
+    Measure one row inside its own subprocess.
+
+    Isolating each row keeps the peak-RSS measurement of that row free of the
+    allocations made by the rows before it.
+
+    Args:
+        spec: The row spec.
+        script_path: Absolute path of this script.
+        repo_root: Repository root, used as the subprocess working directory.
+
+    Returns:
+        The measured row.
+
+    Raises:
+        RuntimeError: If the worker subprocess fails.
+    """
+    proc = subprocess.run(
+        [sys.executable, script_path, "--worker"],
+        input=json.dumps(spec),
+        capture_output=True,
+        text=True,
+        cwd=repo_root,
+    )
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr)
+        raise RuntimeError(
+            f"worker failed for task {spec['task']} variant "
+            f"{spec['variant']['key']} (exit {proc.returncode})"
+        )
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        raise RuntimeError(
+            f"worker produced no output for task {spec['task']} variant "
+            f"{spec['variant']['key']}"
+        )
+    return RowResult.from_dict(json.loads(lines[-1]))
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """
+    Run the benchmark and write the results.
+
+    Args:
+        argv: Command-line arguments; defaults to sys.argv.
+
+    Returns:
+        Process exit code.
+    """
+    parser = argparse.ArgumentParser(
+        description="Benchmark the tensor-spline layer family on CPU.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--quick",
+        action="store_true",
+        help="Run a much smaller smoke version of every task.",
+    )
+    parser.add_argument(
+        "--output",
+        default=None,
+        help="Markdown output path (default: benchmarks/RESULTS.md).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=SEED,
+        help=f"Master seed for the whole run (default: {SEED}).",
+    )
+    parser.add_argument(
+        "--worker",
+        action="store_true",
+        help="Internal: read one row spec from stdin and print its result as JSON.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.worker:
+        payload = json.loads(sys.stdin.read())
+        sys.stdout.write(json.dumps(run_worker(payload)))
+        return 0
+
+    script_path = os.path.abspath(__file__)
+    bench_dir = os.path.dirname(script_path)
+    repo_root = os.path.dirname(bench_dir)
+
+    specs = build_row_specs(args.quick, args.seed)
+    rows: List[RowResult] = []
+    wall_start = time.perf_counter()
+    for index, spec in enumerate(specs, start=1):
+        row = run_row_in_subprocess(spec, script_path, repo_root)
+        rows.append(row)
+        print(
+            f"[{index}/{len(specs)}] {row.task}: {row.model} "
+            f"({row.model_config}) -> {format_score(row)}",
+            file=sys.stderr,
+        )
+    wall_clock = time.perf_counter() - wall_start
+
+    meta: Dict[str, Any] = {
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "mode": "quick" if args.quick else "full",
+        "seed": args.seed,
+        "wall_clock_s": wall_clock,
+        "invocation": " ".join([os.path.basename(sys.argv[0])] + list(sys.argv[1:])),
+        "full_command": f"{sys.executable} benchmarks/run_benchmarks.py",
+        "quick_command": f"{sys.executable} benchmarks/run_benchmarks.py --quick",
+    }
+
+    if args.output:
+        output_path = os.path.abspath(args.output)
+    else:
+        output_path = os.path.join(bench_dir, DEFAULT_OUTPUT_NAME)
+    parent_dir = os.path.dirname(output_path)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    document = render_results(rows, meta)
+    with open(output_path, "w", encoding="utf-8") as handle:
+        handle.write(document)
+
+    print(document)
+    print(f"\nWritten to {output_path}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

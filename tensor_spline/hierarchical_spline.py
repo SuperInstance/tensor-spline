@@ -42,7 +42,7 @@ class HierarchicalSplineLinear(nn.Module):
         patch_size: int = 32,
         alpha_init: float = 0.5,
         bias: bool = True,
-    ):
+    ) -> None:
         super().__init__()
         if in_features < 1:
             raise ValueError(f"in_features must be >= 1, got {in_features}")
@@ -82,7 +82,7 @@ class HierarchicalSplineLinear(nn.Module):
         # Precompute positions
         self._register_positions()
 
-    def _register_positions(self):
+    def _register_positions(self) -> None:
         """Precompute grid positions for materialization."""
         in_coords = torch.linspace(0, self.in_features - 1, self.in_features)
         out_coords = torch.linspace(0, self.out_features - 1, self.out_features)
@@ -184,7 +184,7 @@ class HierarchicalSplineClassifier(nn.Module):
     """Classifier using hierarchical spline for high-dim tasks."""
 
     def __init__(self, input_dim: int, hidden: int, num_classes: int,
-                 coarse_pts: int = 16, fine_pts: int = 8, patch_size: int = 32):
+                 coarse_pts: int = 16, fine_pts: int = 8, patch_size: int = 32) -> None:
         super().__init__()
         self.W_query = HierarchicalSplineLinear(
             input_dim, hidden, coarse_pts=coarse_pts,
