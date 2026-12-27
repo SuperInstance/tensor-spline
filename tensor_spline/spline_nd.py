@@ -21,7 +21,13 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Tuple
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError as exc:  # pragma: no cover - optional dependency
+    raise ImportError(
+        "tensor_spline.spline_nd needs numpy. Install the optional extra: "
+        "pip install 'tensor-spline[nd]'"
+    ) from exc
 
 # ---------------------------------------------------------------------------
 # EisensteinGrid — precomputed lattice lookup tables
