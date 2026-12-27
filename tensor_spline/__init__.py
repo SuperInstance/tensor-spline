@@ -8,16 +8,25 @@ Layers:
   SplineLinear: weights interpolated from hex lattice control points
   LowRankLinear: learned U@V factorization
   HierarchicalSplineLinear: multi-scale coarse+fine interpolation
+  SplineLoRALinear: a frozen nn.Linear plus a trainable spline update
 
 Utilities:
   inject_spline: replace nn.Linear with SplineLinear
   inject_low_rank: replace nn.Linear with LowRankLinear
+  inject_spline_lora: wrap nn.Linear layers in a spline adapter
   recommend_variant: task-aware compression selection
+
+The core package depends on torch alone. numpy and scipy are needed only
+by the optional tensor_spline.spline_nd module (extra: nd), and matplotlib
+only by SplineLinear.plot_surface (extra: plot).
 """
 
 from .spline import SplineLinear, inject_spline, compression_ratio, EisensteinLattice
 from .low_rank import LowRankLinear, LowRankClassifier, inject_low_rank, recommend_variant, VARIANT_GUIDE
 from .hierarchical_spline import HierarchicalSplineLinear, HierarchicalSplineClassifier, inject_hierarchical_spline
+from .spline_lora import SplineLoRALinear, inject_spline_lora, LoRAInjectionReport
+from .spline_conv import SplineConv2d
+from .spline_embedding import SplineEmbedding
 
 __all__ = [
     "SplineLinear",
@@ -32,10 +41,15 @@ __all__ = [
     "HierarchicalSplineLinear",
     "HierarchicalSplineClassifier",
     "inject_hierarchical_spline",
+    "SplineLoRALinear",
+    "inject_spline_lora",
+    "LoRAInjectionReport",
+    "SplineConv2d",
+    "SplineEmbedding",
     "__version__",
 ]
 
-__version__ = "1.0.1"
+__version__ = "2.0.0"
 
 # Auto-register with mesh if plato-core is installed
 try:

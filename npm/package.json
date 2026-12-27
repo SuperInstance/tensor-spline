@@ -1,10 +1,12 @@
 {
   "name": "@superinstance/tensor-spline",
-  "version": "1.0.0",
-  "description": "Neural network layers with Eisenstein lattice weight parameterization. 5-20x compression over dense layers.",
+  "version": "2.0.0",
+  "description": "Neural network layers with Eisenstein lattice weight parameterization \u2014 the TypeScript port of tensor-spline.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc",
     "test": "node --test dist/test.js"
@@ -26,6 +28,7 @@
   },
   "homepage": "https://github.com/SuperInstance/tensor-spline#readme",
   "devDependencies": {
-    "typescript": "^5.0.0"
+    "typescript": "^5.0.0",
+    "@types/node": "^22.10.0"
   }
 }

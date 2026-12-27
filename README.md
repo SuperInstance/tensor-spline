@@ -1,139 +1,222 @@
 # tensor-spline
 
-## The problem with neural network weights
+Compressed neural network layers: weights parameterised by control points on an
+Eisenstein (hexagonal) lattice, by a learned low-rank factorisation, or by both
+at once as an adapter.
 
-A typical `nn.Linear(512, 512)` layer stores 262,144 float32 parameters. That's 1MB per layer. A transformer model has hundreds of these layers. The weights are stored as independent floating-point numbers — every weight is a separate learned value with no relationship to its neighbors.
+```
+pip install tensor-spline              # core: torch only
+pip install "tensor-spline[plot]"      # + matplotlib, for plot_surface()
+pip install "tensor-spline[nd]"         # + numpy/scipy, for tensor_spline.spline_nd
+pip install "tensor-spline[dev]"        # + pytest
+```
 
-But here's the thing: weight matrices aren't random. Adjacent weights in a trained layer are correlated. If weight `[i, j]` is 0.7, weight `[i, j+1]` is probably somewhere near 0.7 too. The weight surface is smooth.
+## What a spline layer is
 
-Spline interpolation exploits this. Instead of storing 262,144 independent values, you store a small number of *control points* and interpolate between them.
-
-## How SplineLinear works
-
-A regular `nn.Linear` layer:
+A regular `nn.Linear` stores every weight independently:
 
 ```python
-# Standard: every weight is independent
-W[i][j] = learned_float
+W[i][j] = learned_float          # 512x512 -> 262,144 numbers
 ```
 
-A `SplineLinear` layer:
+A `SplineLinear` stores a handful of control points and interpolates:
 
 ```python
-# Spline: weights are interpolated from control points
-W[i][j] = interpolate(control_points, position(i, j))
+W[i][j] = interpolate(control_points, position(i, j))   # 16 control points + bias
 ```
 
-The control points sit on an Eisenstein (hexagonal) lattice. Each weight position `(i, j)` maps to a 2D coordinate. The weight value at that position is interpolated from nearby control points. During training, gradients flow back through the interpolation to the control points — standard autograd handles everything.
-
-The math is inverse-distance-squared weighting:
-
-```
-W(p) = Σ_k c_k · d_k⁻² / Σ_k d_k⁻²
-
-where d_k = ||p − L_k|| + ε
-```
-
-Each control point `c_k` contributes to the weight at position `p` proportionally to how close it is. Nearby control points dominate. Far-away ones barely matter.
-
-## Compression ratio
-
-For a `nn.Linear(512, 512)` layer with 16 control points:
+The control points sit on a hexagonal lattice. Each weight position maps to a
+2-D coordinate, and the value there is a normalised inverse-distance-squared
+blend of the control points:
 
 ```
-Dense:    512 × 512 = 262,144 parameters
-Spline:   16 control points + 512 bias = 528 parameters
-Ratio:    262,144 / 528 = 497× compression
+W(p) = Σ_k c_k · d_k⁻² / Σ_k d_k⁻²,   d_k = ||p − L_k|| + ε
 ```
 
-That's not a typo. You're replacing 262K parameters with 528 and the layer still works. The weight surface is smooth enough that 16 control points capture the essential shape.
+Gradients flow back through the interpolation to the control points, so the
+optimizer only ever touches `n_control_points` scalars.
 
-## What's actually happening?
+For a `nn.Linear(512, 512)` with 16 control points that is 262,144 parameters
+becoming 528 — a 497× reduction.
 
-The interpolation creates a smooth surface that passes near (but not through) the control points. Think of it like a rubber sheet with pegs at the control-point locations — the sheet stretches to minimize the total bending energy. The optimizer only tweaks the peg heights; the sheet shape follows automatically.
+## What a spline layer is *not*
 
-Three basis functions are available:
+**A spline is a statement about neighbours.** It says that `W[i][j]` should be
+close to `W[i+1][j]`. In a layer that was *trained* as a spline, training is
+what makes that true. In a layer that was trained densely, nothing makes it
+true: the rows and columns of a trained matrix are in no order.
 
-| Basis | How it works | Best for |
-|-------|-------------|----------|
-| `eisenstein` | Inverse-distance² on hexagonal lattice | General use |
-| `bspline` | Bicubic interpolation, applied in factors | Strong locality; the fastest |
-| `gaussian` | RBF with learned bandwidth σ | Adaptive smoothness |
+The project's own measurement ([`docs/SHAPES.md`](docs/SHAPES.md)) on a trained
+128×128 layer:
 
-## Install and use
+| Layout | Share of the energy |
+|---|---|
+| The mean, 1 number | 1.77% |
+| 16 points, Eisenstein | 2.02% |
+| 16 points, at random | 1.92% |
+| Rank 4, 1,024 numbers | 47.8% |
 
-```bash
-pip install tensor-spline
-```
+Sixteen control points on a trained layer are worth barely more than the mean.
+That is why this library offers the adapter form, and why
+`SplineLinear.from_pretrained` reports its real reconstruction error instead
+of pretending.
+
+## Quickstart
 
 ```python
 import torch
-import torch.nn as nn
-from tensor_spline import SplineLinear, inject_spline, compression_ratio
+from tensor_spline import SplineLinear, SplineLoRALinear, inject_spline, inject_spline_lora
 
-# Replace a single layer
-layer = SplineLinear(512, 512, n_control_points=16, basis="eisenstein")
-x = torch.randn(4, 512)
-print(layer(x).shape)                    # torch.Size([4, 512])
-print(layer.compression_ratio())          # ~497×
-print(layer.num_trainable_params())       # 528
+# One layer.
+layer = SplineLinear(512, 512, n_control_points=16)
 
-# Inject into an entire model
-model = nn.Sequential(
-    nn.Linear(784, 512),
-    nn.ReLU(),
-    nn.Linear(512, 10),
-)
-injection_map = inject_spline(model, n_control_points=16)
-stats = compression_ratio(model)
-print(f"Compressed {stats['ratio']:.0f}× ({stats['n_spline_layers']} layers)")
+# An adapter on a frozen layer: the update starts at exactly zero, so the
+# adapted model is the base model until the first optimizer step.
+adapter = SplineLoRALinear(torch.nn.Linear(512, 512), n_control_points=16, alpha=32)
+
+# Bake it back into a plain nn.Linear for deployment.
+dense = adapter.merge_and_unload()
+
+# Whole model: replace every nn.Linear ...
+model = inject_spline(model, n_control_points=16)
+
+# ... or wrap the interesting ones in an adapter.
+report = inject_spline_lora(model, target_modules=["q_proj", "v_proj"])
+print(report.summary())
 ```
 
-## The Eisenstein lattice
+`inject_spline` also does smart profiling: give it a parameter budget and it
+hands the control points out across the layers, choosing a basis per layer and
+printing the plan.
 
-Control points are placed on the densest possible 2D grid — the Eisenstein lattice (hexagonal packing, proven optimal by Thue 1910). Points at positions `a + bω` where `ω = e^(2πi/3)`.
+```python
+inject_spline(model, mode="target_ratio", target_ratio=0.05, auto_basis=True, verbose=True)
+```
+
+## Which layer should you use?
+
+| | Use it when | Watch out for |
+|---|---|---|
+| `SplineLinear` | you are training the layer from scratch and the inputs are smooth in the weight index — sensor drift, spatial fields, sampled signals | the compression is real; the accuracy is only there if the layer is *trained* as a spline |
+| `SplineLoRALinear` | you want to adapt a pretrained model: the base weights stay frozen and only a few control points move | the adapter can only express a smooth, low-rank-ish update |
+| `LowRankLinear` | the dense layer has sharp structure, or the task is classification rather than smooth regression | the factorisation is a different bias: it is rank-limited, not smoothness-limited |
+| `HierarchicalSplineLinear` | you want a coarse global shape plus local patches | two grids, more parameters than a single-scale spline |
+
+`recommend_variant("smooth drift regression")` gives a task-aware hint, and
+`VARIANT_GUIDE` explains what each variant is for.
+
+## Fitting an existing dense layer
+
+```python
+from tensor_spline import SplineLinear
+
+layer = SplineLinear.from_pretrained(existing_linear, n_control_points=16)
+print(layer.fit_report)
+```
+
+`from_pretrained` fits the control points by least squares, and also fits a
+row/column reordering derived from the leading singular vectors (correlated
+neurons end up next to each other, so local patches can emerge). It fits both
+ways, keeps the better one, and reports the real numbers:
+
+```python
+{
+  "mse_direct": 0.00519,            # fitted without reordering
+  "mse_permuted": 0.00503,          # fitted with reordering
+  "relative_error_direct": 0.995,   # as a share of the weight variance
+  "relative_error_permuted": 0.963,
+  "used_permutation": True,
+  "compression_ratio": 48.75,
+}
+```
+
+A relative error near 1.0 means the spline explains no more than the mean
+would. That is the honest answer for an unstructured matrix, and it is the
+signal to use `SplineLoRALinear` or `LowRankLinear` instead.
+
+## Memory and deployment
+
+The eisenstein and gaussian bases need one kernel row per (weight position,
+control point). Materialising all of that at once costs
+`out × in × n_control_points` numbers — a gigabyte for a 4096×4096 layer with
+16 control points. The forward pass therefore works in chunks of output rows
+and never allocates more than about 32 MB of kernel; the bspline basis stays
+fully factored and never materialises the weight matrix at all.
+
+For inference, `use_cache=True` (or `freeze()`) caches the reconstructed
+weight matrix and reuses it until a parameter changes:
+
+```python
+layer.freeze()          # no gradients, cached weights
+layer.to_dense()        # a plain nn.Linear, for ONNX / TensorRT / INT8
+layer.export_linear()   # the same thing, named for deployment pipelines
+```
+
+## Convolution and embeddings
+
+```python
+from tensor_spline import SplineConv2d, SplineEmbedding
+
+conv = SplineConv2d(3, 16, kernel_size=7)        # the kernel is a spline over (kh, kw)
+emb = SplineEmbedding(10000, 256, n_control_points=16)   # per-token spline over the embedding axis
+```
+
+For a 3×3 kernel a spline kernel has *more* parameters than the dense kernel;
+the default control-point count adapts to the kernel size, and for very small
+kernels `LowRankLinear` is the better tool.
+
+## Visualising a layer
+
+```python
+layer.plot_surface()      # needs the `plot` extra (matplotlib)
+```
+
+The reconstructed weight surface with the control points drawn on top — the
+quickest way to see an under-fitted layer (a flat surface with a few peaks)
+apart from an over-parameterised one (a surface that wiggles between control
+points).
+
+## Benchmarks
+
+`benchmarks/run_benchmarks.py` compares the dense baseline, `LowRankLinear`,
+the three spline bases and `HierarchicalSplineLinear` at matched parameter
+counts across three tasks (smooth regression, image classification, and a
+transformer adapter task), and writes the measured table to
+[`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
+
+```bash
+python benchmarks/run_benchmarks.py           # the full run
+python benchmarks/run_benchmarks.py --quick   # a fast smoke run
+```
+
+The numbers there are measurements, not claims: the script prints where the
+dense layer wins, where the low-rank layer wins, and where the splines win.
+
+## The Eisenstein lattice
 
 ```python
 from tensor_spline import EisensteinLattice
 
 lattice = EisensteinLattice(7)
-print(lattice.positions().shape)          # torch.Size([7, 2])
-# First point is always the origin (closest to center)
-print(lattice.positions()[0])             # tensor([0., 0.])
+lattice.positions()          # (7, 2) — the first point is always the origin
+lattice.nearest_k([0.0, 0.0], k=4)
 ```
 
-Other shapes have been tried, in two and three dimensions. [docs/SHAPES.md](docs/SHAPES.md) says how they did, and why a layer that was trained the usual way cannot be turned into a spline afterwards.
+The lattice is spanned by {1, ω} with ω = e^(2πi/3); a point (a, b) maps to
+(a − b/2, b·√3/2). The n points closest to the origin are used, normalised so
+the outermost sits at unit radius, which maximises the density where it
+matters most.
 
-## Hierarchical and low-rank variants
+## Related repos
 
-`tensor-spline` includes two additional compression strategies:
-
-- **HierarchicalSplineLinear** — multi-scale: coarse control points capture global shape, fine control points capture local detail. More expressive than flat spline for the same parameter budget.
-- **LowRankLinear** — standard U×V matrix factorization. Simpler than spline but effective when weights have low intrinsic rank.
-
-```python
-from tensor_spline import recommend_variant
-
-# Task-aware recommendation: pass a description, get "spline" or "lowrank"
-print(recommend_variant("detect drift in sensor data"))   # spline
-print(recommend_variant("classify documents by topic"))   # lowrank
-```
-
-## Why does this work?
-
-Neural network weights are smooth surfaces. Smooth surfaces need far fewer control points than independent samples to represent accurately. This is the same principle behind JPEG compression (store low-frequency components, drop high-frequency noise), vector graphics (bezier curves instead of pixel grids), and NURBS modeling in CAD.
-
-The Eisenstein lattice maximizes control-point coverage because hexagonal packing is the densest arrangement in 2D. Each control point "covers" the maximum possible area, so you need fewer of them.
-
-The optimizer only updates control-point values. The interpolation handles the rest. Less parameters means faster training, less memory, and natural regularization — the spline can't overfit to noise because it doesn't have enough degrees of freedom.
-
-## Related Repos
-
-- **[flux-tensor-midi](https://github.com/SuperInstance/flux-tensor-midi)** — INT8-saturated MIDI for neural synthesis (uses Eisenstein lattice)
-- **[constraint-instrument](https://github.com/SuperInstance/constraint-instrument)** — Constraint-based music generation (uses spline surfaces)
-- **[plato-room-musician](https://github.com/SuperInstance/plato-room-musician)** — Sonify fleet activity via MIDI
-- **[penrose-memory](https://github.com/SuperInstance/penrose-memory)** — Aperiodic memory palace (related aperiodic math)
+- [`docs/SHAPES.md`](docs/SHAPES.md) — the experiments behind the choice of
+  control-point layout, including the measurements that say when a spline is
+  the wrong tool.
+- [plato-papers](https://github.com/SuperInstance/plato-papers) — the paper
+  "What the Icosahedron Is Good For".
+- [SuperInstance/freecps](https://github.com/SuperInstance/freecps) — the
+  free-probability workbench this library grew out of.
 
 ## License
 
-MIT
+MIT.

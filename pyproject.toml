@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tensor-spline"
-version = "1.0.1"
-description = "Compressed neural network layers — Eisenstein lattice splines and low-rank factorization"
+version = "2.0.0"
+description = "Compressed neural network layers — Eisenstein lattice splines, spline adapters and low-rank factorization"
 readme = "README.md"
 requires-python = ">=3.9"
 license = {text = "MIT"}
-dependencies = ["numpy>=1.24", "scipy>=1.10", "torch>=2.0"]
+dependencies = ["torch>=2.0"]
 authors = [{name = "tensor-spline contributors"}]
 
 [project.urls]
@@ -17,9 +17,23 @@ Homepage = "https://github.com/SuperInstance/tensor-spline"
 Repository = "https://github.com/SuperInstance/tensor-spline"
 Issues = "https://github.com/SuperInstance/tensor-spline/issues"
 
+# The core package depends on torch alone. Everything else is optional and
+# has a clean fallback:
+#   nd    - the numpy/scipy module tensor_spline.spline_nd
+#   mesh  - registering the layer with plato-core's mesh
+#   plot  - SplineLinear.plot_surface()
+#   bench - the benchmark suite and its optional plots
+#   hf    - adapters on Hugging Face models (transformers is never imported
+#           by the core package)
+#   onnx  - exporting a baked layer
 [project.optional-dependencies]
-mesh = ["plato-core>=0.1.0"]
-dev = ["pytest>=7.0"]
+nd = ["numpy>=1.24", "scipy>=1.10"]
+mesh = ["plato-core>=0.1.0", "numpy>=1.24"]
+plot = ["matplotlib>=3.7"]
+bench = ["matplotlib>=3.7"]
+hf = ["transformers>=4.40"]
+onnx = ["onnx>=1.16"]
+dev = ["pytest>=7.0", "numpy>=1.24", "scipy>=1.10"]
 
 [project.entry-points."superinstance.plugins"]
 tensor-spline = "tensor_spline.mesh:register_tensor_spline"
@@ -29,4 +43,7 @@ pythonpath = ["."]
 
 [tool.setuptools.packages.find]
 include = ["tensor_spline*"]
-exclude = ["tests*"]
+exclude = ["tests*", "tensor_spline.tests*", "benchmarks*"]
+
+[tool.setuptools.package-data]
+tensor_spline = ["py.typed"]

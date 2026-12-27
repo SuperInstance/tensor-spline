@@ -1,0 +1,5 @@
+# The compiled test file is not part of the published package.
+dist/test.js
+dist/test.d.ts
+src/
+node_modules/
