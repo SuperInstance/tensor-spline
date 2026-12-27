@@ -2,12 +2,14 @@
 Tests for low-rank linear layer.
 """
 
-import pytest
 import torch
 import torch.nn as nn
+
 from tensor_spline.low_rank import (
-    LowRankLinear, LowRankClassifier, inject_low_rank,
-    recommend_variant, VARIANT_GUIDE,
+    LowRankClassifier,
+    LowRankLinear,
+    inject_low_rank,
+    recommend_variant,
 )
 
 
@@ -61,18 +63,18 @@ class TestLowRankClassifier:
         y = torch.randint(0, nc, (n,))
         for c in range(nc):
             X[y == c, c*8:(c+1)*8] += 2.0
-        
+
         model = LowRankClassifier(dim, 32, nc, rank=8)
         opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
         loss_fn = nn.CrossEntropyLoss()
-        
+
         model.train()
         for _ in range(30):
             opt.zero_grad()
             loss = loss_fn(model(X[:160]), y[:160])
             loss.backward()
             opt.step()
-        
+
         model.eval()
         with torch.no_grad():
             acc = (model(X[160:]).argmax(1) == y[160:]).float().mean().item()

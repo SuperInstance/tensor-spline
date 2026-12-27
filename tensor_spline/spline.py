@@ -40,7 +40,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-
 # ---------------------------------------------------------------------------
 # EisensteinLattice
 # ---------------------------------------------------------------------------
@@ -194,7 +193,8 @@ class SplineLinear(nn.Module):
     Drop-in replacement for ``nn.Linear`` with lattice-parameterised weights.
 
     The weight matrix W (shape ``out_features × in_features``) is defined
-    by the control-point scalar values on every forward pass. Gradients flow back through the interpolation to the control
+    by the control-point scalar values on every forward pass. Gradients flow back
+    through the interpolation to the control
     points via standard autograd — the optimizer only updates
     ``n_control_points`` scalars instead of ``out × in`` independent
     weights.

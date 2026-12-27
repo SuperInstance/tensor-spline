@@ -2,11 +2,12 @@
 Tests for hierarchical spline — multi-scale control points.
 """
 
-import pytest
 import torch
 import torch.nn as nn
+
 from tensor_spline.hierarchical_spline import (
-    HierarchicalSplineLinear, HierarchicalSplineClassifier,
+    HierarchicalSplineClassifier,
+    HierarchicalSplineLinear,
     inject_hierarchical_spline,
 )
 
@@ -89,7 +90,7 @@ class TestHighDimTask:
             opt.zero_grad()
             nn.CrossEntropyLoss()(model(X[:80]), y[:80]).backward()
             opt.step()
-        
+
         model.eval()
         with torch.no_grad():
             acc = (model(X[80:]).argmax(1) == y[80:]).float().mean().item()

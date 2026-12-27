@@ -49,6 +49,7 @@ class TestSplineConv2dShapes:
         assert torch.allclose(out, reference, atol=1e-6)
 
         kh = kw = 3
+        assert kh == kw
         expected = (12 + 2 * padding - dilation * (kh - 1) - 1) // stride + 1
         assert out.shape == (2, 6, expected, expected)
 

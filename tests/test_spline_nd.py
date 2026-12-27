@@ -10,19 +10,17 @@ Covers:
   - PyTorch wrapper (if torch available)
 """
 
-import math
-import pytest
 import numpy as np
+import pytest
 from numpy.testing import assert_allclose
 
 from tensor_spline.spline_nd import (
     EisensteinGrid,
-    SplineLinearND,
     HierarchicalSplineND,
-    benchmark_spline_nd,
+    SplineLinearND,
     benchmark_hierarchical,
+    benchmark_spline_nd,
 )
-
 
 # =====================================================================
 # EisensteinGrid
@@ -397,6 +395,7 @@ class TestBenchmark:
 
 try:
     import torch
+
     from tensor_spline.spline_nd import SplineLinearNDTorch
 
     class TestSplineLinearNDTorch:

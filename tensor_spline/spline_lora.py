@@ -32,8 +32,9 @@ inject_spline_lora    Wrap the matching layers of a model (PyTorch or
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, List, Optional
 
 import torch
 import torch.nn as nn
@@ -200,14 +201,14 @@ class SplineLoRALinear(nn.Module):
 
 
 @dataclass
-class LoRAInjectionReport:
+class LoRAInjectionReport(Mapping[str, str]):
     """
     What ``inject_spline_lora`` did.
 
-    The report behaves like the ``injection_map`` dict returned by
-    ``inject_spline`` (it supports ``[]``, ``items()``, ``keys()``,
-    ``values()`` and iteration over the names), and additionally carries
-    the adapter modules and a printable summary.
+    The report is a read-only mapping of module path to ``"spline_lora"``,
+    so it can be used wherever the ``injection_map`` dict returned by
+    ``inject_spline`` could. It additionally carries the adapter modules
+    and a printable summary.
 
     Attributes:
         injection_map: ``{module path: "spline_lora"}``.
@@ -228,21 +229,11 @@ class LoRAInjectionReport:
     def __len__(self) -> int:
         return len(self.injection_map)
 
-    def __contains__(self, key: object) -> bool:
-        return key in self.injection_map
-
-    def keys(self) -> Iterable[str]:  # type: ignore[override]
-        return self.injection_map.keys()
-
-    def values(self) -> Iterable[str]:  # type: ignore[override]
-        return self.injection_map.values()
-
-    def items(self) -> Iterable[Tuple[str, str]]:  # type: ignore[override]
-        return self.injection_map.items()
-
     def summary(self) -> str:
         """A one-line-per-layer summary of the injection."""
-        lines = [f"{'layer':40s} {'shape':>14s} {'adapter params':>14s} {'ratio':>8s}"]
+        lines = [
+            f"{'layer':40s} {'shape':>14s} {'adapter params':>14s} {'ratio':>8s}"
+        ]
         lines.append("-" * len(lines[0]))
         for name, adapter in self.adapters.items():
             dense = adapter.num_equivalent_dense_params()

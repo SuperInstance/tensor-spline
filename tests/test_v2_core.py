@@ -4,7 +4,6 @@ Covers the chunked forward pass, the inference cache, the dense export,
 permutation-aware post-hoc fitting and the spline adapter (LoRA).
 """
 
-import math
 
 import pytest
 import torch

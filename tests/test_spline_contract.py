@@ -15,8 +15,12 @@ import math
 import pytest
 import torch
 import torch.nn as nn
+
 from tensor_spline.spline import (
-    EisensteinLattice, SplineLinear, inject_spline, compression_ratio,
+    EisensteinLattice,
+    SplineLinear,
+    compression_ratio,
+    inject_spline,
 )
 
 

@@ -21,12 +21,22 @@ by the optional tensor_spline.spline_nd module (extra: nd), and matplotlib
 only by SplineLinear.plot_surface (extra: plot).
 """
 
-from .spline import SplineLinear, inject_spline, compression_ratio, EisensteinLattice
-from .low_rank import LowRankLinear, LowRankClassifier, inject_low_rank, recommend_variant, VARIANT_GUIDE
-from .hierarchical_spline import HierarchicalSplineLinear, HierarchicalSplineClassifier, inject_hierarchical_spline
-from .spline_lora import SplineLoRALinear, inject_spline_lora, LoRAInjectionReport
+from .hierarchical_spline import (
+    HierarchicalSplineClassifier,
+    HierarchicalSplineLinear,
+    inject_hierarchical_spline,
+)
+from .low_rank import (
+    VARIANT_GUIDE,
+    LowRankClassifier,
+    LowRankLinear,
+    inject_low_rank,
+    recommend_variant,
+)
+from .spline import EisensteinLattice, SplineLinear, compression_ratio, inject_spline
 from .spline_conv import SplineConv2d
 from .spline_embedding import SplineEmbedding
+from .spline_lora import LoRAInjectionReport, SplineLoRALinear, inject_spline_lora
 
 __all__ = [
     "SplineLinear",
@@ -54,6 +64,7 @@ __version__ = "2.0.0"
 # Auto-register with mesh if plato-core is installed
 try:
     from plato_core.registry import registry
+
     from tensor_spline.mesh import register_tensor_spline
     register_tensor_spline(registry)
 except ImportError:

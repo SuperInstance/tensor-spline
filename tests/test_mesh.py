@@ -1,6 +1,5 @@
 """Tests for mesh.py — SuperInstance mesh registration."""
 
-import pytest
 
 
 class TestMeshRegistration:

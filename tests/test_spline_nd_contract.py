@@ -4,8 +4,11 @@ import numpy as np
 import pytest
 
 from tensor_spline.spline_nd import (
-    EisensteinGrid, SplineLinearND, HierarchicalSplineND,
-    benchmark_spline_nd, benchmark_hierarchical,
+    EisensteinGrid,
+    HierarchicalSplineND,
+    SplineLinearND,
+    benchmark_hierarchical,
+    benchmark_spline_nd,
 )
 
 
@@ -200,6 +203,7 @@ class TestBenchmark:
 # Optional PyTorch wrapper tests
 try:
     import torch
+
     from tensor_spline.spline_nd import SplineLinearNDTorch
 
     class TestSplineLinearNDTorch:
