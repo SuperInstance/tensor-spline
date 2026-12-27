@@ -87,6 +87,19 @@ jobs:
           print("wheel contents are clean")
           PY
 
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff
+        run: python -m pip install --upgrade pip ruff
+      - name: Ruff
+        run: ruff check tensor_spline/ tests/
+
   npm:
     name: npm package
     runs-on: ubuntu-latest

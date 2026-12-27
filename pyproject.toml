@@ -33,7 +33,7 @@ plot = ["matplotlib>=3.7"]
 bench = ["matplotlib>=3.7"]
 hf = ["transformers>=4.40"]
 onnx = ["onnx>=1.16"]
-dev = ["pytest>=7.0", "numpy>=1.24", "scipy>=1.10"]
+dev = ["pytest>=7.0", "numpy>=1.24", "scipy>=1.10", "ruff>=0.6"]
 
 [project.entry-points."superinstance.plugins"]
 tensor-spline = "tensor_spline.mesh:register_tensor_spline"
