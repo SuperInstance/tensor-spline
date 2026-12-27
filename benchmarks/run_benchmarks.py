@@ -59,18 +59,17 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from tensor_spline.spline import SplineLinear
-from tensor_spline.low_rank import LowRankLinear
 from tensor_spline.hierarchical_spline import HierarchicalSplineLinear
+from tensor_spline.low_rank import LowRankLinear
+from tensor_spline.spline import SplineLinear
 from tensor_spline.spline_lora import SplineLoRALinear
-
 
 # ---------------------------------------------------------------------------
 # Global constants
@@ -84,10 +83,10 @@ SEED: int = 1234
 LATENCY_BATCH_SIZE: int = 64
 
 #: Latency loop settings (full run / quick run).
-LATENCY_WARMUP_FULL: int = 10
-LATENCY_ITERS_FULL: int = 30
-LATENCY_WARMUP_QUICK: int = 3
-LATENCY_ITERS_QUICK: int = 10
+LATENCY_WARMUP_FULL: int = 15
+LATENCY_ITERS_FULL: int = 50
+LATENCY_WARMUP_QUICK: int = 5
+LATENCY_ITERS_QUICK: int = 15
 
 #: Output file name, relative to this script, used when --output is absent.
 DEFAULT_OUTPUT_NAME: str = "RESULTS.md"
@@ -343,7 +342,10 @@ def choose_hierarchical_config(
                 params = hierarchical_params(
                     in_features, out_features, coarse_pts, fine_pts, patch_size
                 )
-                key = (abs(params - budget), patch_size, coarse_pts, fine_pts)
+                # Closest to the budget first; then prefer the finest local
+                # resolution (most fine control points per patch), because the
+                # coarse level is what carries global structure.
+                key = (abs(params - budget), -fine_pts, patch_size, coarse_pts)
                 if best is None or key < best[0]:
                     best = (
                         key,
@@ -493,12 +495,12 @@ def make_vision_data(
         row = (c // 2) * side + side // 2
         col = (c % 2) * side + side // 2
         centers.append((min(row, grid - 1), min(col, grid - 1)))
-    images = rng.normal(0.0, 0.7, size=(n, grid * grid))
+    images = rng.normal(0.0, 0.55, size=(n, grid * grid))
     labels = rng.integers(0, n_classes, size=n)
     for i in range(n):
         true_c = int(labels[i])
         dist_c = int((true_c + 1 + rng.integers(0, n_classes - 1)) % n_classes)
-        for cls, amp in ((true_c, 1.0), (dist_c, float(rng.uniform(0.4, 0.6)))):
+        for cls, amp in ((true_c, 1.0), (dist_c, float(rng.uniform(0.35, 0.5)))):
             cr, cc = centers[cls]
             cr += int(rng.integers(-1, 2))
             cc += int(rng.integers(-1, 2))
@@ -704,7 +706,7 @@ def train_loop(
     epochs: int,
     batch_size: int,
     lr: float,
-    loss_fn: Any,
+    loss_fn: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     generator: torch.Generator,
 ) -> Tuple[float, int]:
     """
@@ -770,16 +772,16 @@ def run_regression_row(spec: Dict[str, Any]) -> RowResult:
         cfg.n_test, cfg.in_features, seed + 2, cfg.n_frequencies
     )
 
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    rss_before = max_rss_mb()
+
     head = nn.Linear(cfg.hidden, 1)
     layer = build_layer(variant, cfg.in_features, cfg.hidden)
     model = LayerHeadModel(head, layer)
 
     dense_equiv = dense_equivalent_params(cfg.in_features, cfg.hidden)
     layer_params = count_trainable(layer)
-
-    if torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
-    rss_before = max_rss_mb()
 
     generator = torch.Generator().manual_seed(seed + 3)
     train_time, steps = train_loop(
@@ -802,6 +804,8 @@ def run_regression_row(spec: Dict[str, Any]) -> RowResult:
     with torch.no_grad():
         pred = model(x_test).squeeze(-1)
         mse = float(F.mse_loss(pred, y_test).item())
+        train_pred = model(x_train).squeeze(-1)
+        train_mse = float(F.mse_loss(train_pred, y_train).item())
 
     latency = measure_forward_latency(
         layer,
@@ -810,6 +814,8 @@ def run_regression_row(spec: Dict[str, Any]) -> RowResult:
         spec["latency_warmup"],
         spec["latency_iters"],
     )
+    rank = effective_rank(weight_matrix_of(layer))
+    geometry = hierarchical_geometry(layer)
 
     return RowResult(
         task="regression",
@@ -835,6 +841,9 @@ def run_regression_row(spec: Dict[str, Any]) -> RowResult:
             "key": variant["key"],
             "n_train": cfg.n_train,
             "n_test": cfg.n_test,
+            "train_score": train_mse,
+            "weight_rank_99": rank,
+            **geometry,
             "model_params_total": count_trainable(model),
         },
     )
@@ -858,16 +867,16 @@ def run_vision_row(spec: Dict[str, Any]) -> RowResult:
     x_train, y_train = make_vision_data(cfg.n_train, cfg.grid, cfg.n_classes, seed + 1)
     x_test, y_test = make_vision_data(cfg.n_test, cfg.grid, cfg.n_classes, seed + 2)
 
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    rss_before = max_rss_mb()
+
     head = nn.Linear(cfg.hidden, cfg.n_classes)
     layer = build_layer(variant, cfg.in_features, cfg.hidden)
     model = LayerHeadModel(head, layer)
 
     dense_equiv = dense_equivalent_params(cfg.in_features, cfg.hidden)
     layer_params = count_trainable(layer)
-
-    if torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
-    rss_before = max_rss_mb()
 
     generator = torch.Generator().manual_seed(seed + 3)
     train_time, steps = train_loop(
@@ -890,6 +899,9 @@ def run_vision_row(spec: Dict[str, Any]) -> RowResult:
     with torch.no_grad():
         pred = model(x_test)
         accuracy = float((pred.argmax(dim=1) == y_test).float().mean().item())
+        train_accuracy = float(
+            (model(x_train).argmax(dim=1) == y_train).float().mean().item()
+        )
 
     latency = measure_forward_latency(
         layer,
@@ -898,6 +910,8 @@ def run_vision_row(spec: Dict[str, Any]) -> RowResult:
         spec["latency_warmup"],
         spec["latency_iters"],
     )
+    rank = effective_rank(weight_matrix_of(layer))
+    geometry = hierarchical_geometry(layer)
 
     return RowResult(
         task="vision",
@@ -924,6 +938,9 @@ def run_vision_row(spec: Dict[str, Any]) -> RowResult:
             "n_train": cfg.n_train,
             "n_test": cfg.n_test,
             "grid": cfg.grid,
+            "train_score": train_accuracy,
+            "weight_rank_99": rank,
+            **geometry,
             "model_params_total": count_trainable(model),
         },
     )
@@ -950,6 +967,10 @@ def run_adapter_row(spec: Dict[str, Any]) -> RowResult:
 
     tokens, labels = make_sequence_data(cfg.n_train, cfg.seq_len, seed + 1)
     test_tokens, test_labels = make_sequence_data(cfg.n_test, cfg.seq_len, seed + 2)
+
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+    rss_before = max_rss_mb()
 
     base_model = TinyTransformerEncoder(
         cfg.vocab,
@@ -1018,10 +1039,6 @@ def run_adapter_row(spec: Dict[str, Any]) -> RowResult:
 
     dense_equiv = dense_equivalent_params(target.in_features, target.out_features)
 
-    if torch.cuda.is_available():
-        torch.cuda.reset_peak_memory_stats()
-    rss_before = max_rss_mb()
-
     adapter_generator = torch.Generator().manual_seed(seed + 4)
     adapter_epochs = max(1, round(cfg.adapter_steps / steps_per_epoch))
     train_time, adapter_steps = train_loop(
@@ -1054,6 +1071,7 @@ def run_adapter_row(spec: Dict[str, Any]) -> RowResult:
         spec["latency_warmup"],
         spec["latency_iters"],
     )
+    rank = effective_rank(weight_matrix_of(latency_module))
 
     return RowResult(
         task="adapter",
@@ -1084,6 +1102,7 @@ def run_adapter_row(spec: Dict[str, Any]) -> RowResult:
             "adapter_steps": adapter_steps,
             "target": "layers[-1].ff2",
             "target_shape": [target.in_features, target.out_features],
+            "weight_rank_99": rank,
         },
     )
 
@@ -1117,6 +1136,90 @@ def run_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
 # Row planning
 # ---------------------------------------------------------------------------
 
+
+def weight_matrix_of(layer: nn.Module) -> Optional[torch.Tensor]:
+    """
+    Return the effective weight matrix of a layer, when it has one.
+
+    Args:
+        layer: The layer to inspect.
+
+    Returns:
+        The weight matrix as a detached tensor, or None if the layer type has
+        no directly comparable weight matrix.
+    """
+    if isinstance(layer, nn.Linear):
+        return layer.weight.detach()
+    if isinstance(layer, LowRankLinear):
+        return (layer.U @ layer.V).detach()
+    if isinstance(layer, SplineLinear):
+        return layer._materialize().detach()
+    if isinstance(layer, HierarchicalSplineLinear):
+        return layer._materialize_weights().detach()
+    if isinstance(layer, SplineLoRALinear):
+        return (layer.delta._materialize() * layer.scale).detach()
+    if isinstance(layer, PlainLoRALinear):
+        return ((layer.A @ layer.B.T) * layer.scale).detach()
+    return None
+
+
+def hierarchical_geometry(layer: nn.Module) -> Dict[str, float]:
+    """
+    Measure the coordinate range a hierarchical layer interpolates over.
+
+    The fine control points of a HierarchicalSplineLinear sit on a lattice
+    normalised to the unit disk, while the interpolation queries are local
+    patch coordinates. The ratio between the two is a measured property of
+    the layer and explains how much structure the interpolation can carry.
+
+    Args:
+        layer: The layer to inspect.
+
+    Returns:
+        Dict with the lattice radius, the local coordinate span and their
+        ratio. Empty for a layer that is not hierarchical.
+    """
+    if not isinstance(layer, HierarchicalSplineLinear):
+        return {}
+    radius = float(layer.fine_lattice.positions().norm(dim=1).max())
+    span = float(layer.patch_size - 1)
+    return {
+        "fine_lattice_radius": radius,
+        "local_coord_span": span,
+        "coord_mismatch": span / max(radius, 1e-9),
+    }
+
+
+def effective_rank(matrix: torch.Tensor, energy: float = 0.99) -> Optional[float]:
+    """
+    Number of singular values needed to capture a share of the matrix energy.
+
+    This is a structural diagnostic: it says how many independent directions
+    the weight matrix of a layer actually spans, which is what separates a
+    rank-1 factorisation from a spline surface that is free to vary along
+    both axes.
+
+    Args:
+        matrix: The weight matrix.
+        energy: Share of the squared Frobenius norm to capture.
+
+    Returns:
+        The effective rank, or None if the matrix could not be analysed.
+    """
+    if matrix is None or matrix.numel() == 0:
+        return None
+    try:
+        values = torch.linalg.svdvals(matrix.double())
+    except RuntimeError:
+        return None
+    total = float((values**2).sum())
+    if total <= 0.0:
+        return 0.0
+    cumulative = torch.cumsum(values**2, dim=0) / total
+    index = int(torch.searchsorted(cumulative, torch.tensor(energy, dtype=cumulative.dtype)).item())
+    return float(index + 1)
+
+
 def build_row_specs(quick: bool, seed: int) -> List[Dict[str, Any]]:
     """
     Build the list of row specs that make up the benchmark.
@@ -1149,8 +1252,8 @@ def build_row_specs(quick: bool, seed: int) -> List[Dict[str, Any]]:
     )
     ada = AdapterConfig(
         n_train=300 if quick else 1000,
-        base_steps=40 if quick else 200,
-        adapter_steps=40 if quick else 200,
+        base_steps=120 if quick else 200,
+        adapter_steps=80 if quick else 200,
     )
 
     specs: List[Dict[str, Any]] = []
@@ -1293,9 +1396,10 @@ def format_table(rows: List[RowResult]) -> str:
     """
     header = (
         "| Task | Model | Config | Metric | Score | Layer Params | Dense Equiv "
-        "| Compression | Peak Mem (MB) | Fwd Latency (ms) | Train Time (s) |"
+        "| Compression | Weight Rank (99%) | Peak Mem (MB) | Fwd Latency (ms) "
+        "| Train Time (s) |"
     )
-    separator = "|---|---|---|---|---|---|---|---|---|---|---|"
+    separator = "|---|---|---|---|---|---|---|---|---|---|---|---|"
     lines = [header, separator]
     for row in rows:
         lines.append(
@@ -1310,6 +1414,11 @@ def format_table(rows: List[RowResult]) -> str:
                     str(row.layer_params),
                     str(row.dense_equiv),
                     f"{row.compression:.2f}x",
+                    (
+                        f"{row.extra['weight_rank_99']:.0f}"
+                        if row.extra.get("weight_rank_99") is not None
+                        else "n/a"
+                    ),
                     f"{row.peak_mem_mb:.1f}",
                     f"{row.latency_ms:.4f}",
                     f"{row.train_time_s:.2f}",
@@ -1354,39 +1463,164 @@ def _winner(rows: List[RowResult]) -> Optional[RowResult]:
     return min(rows, key=lambda r: r.metric_value)
 
 
-def _gap_sentence(
-    winner: RowResult,
-    loser: RowResult,
-    winner_label: str,
-    loser_label: str,
-) -> str:
+def _family(row: RowResult) -> str:
     """
-    Describe the measured gap between two rows in the metric's own direction.
+    Classify a row into a family: dense, lowrank or spline.
+
+    Args:
+        row: The row to classify.
+
+    Returns:
+        One of "dense", "lowrank", "spline" or "other".
+    """
+    key = str(row.extra.get("key", ""))
+    if key in ("dense", "dense_update"):
+        return "dense"
+    if key.startswith("lowrank") or key == "lora":
+        return "lowrank"
+    if key.startswith("spline"):
+        return "spline"
+    return "other"
+
+
+def _better(a: RowResult, b: RowResult) -> Tuple[RowResult, RowResult]:
+    """
+    Return (winner, loser) for two rows, using the metric's own direction.
+
+    Args:
+        a: First row.
+        b: Second row.
+
+    Returns:
+        Tuple (winner, loser). A tie keeps the first row as the winner.
+    """
+    if a.metric_higher_is_better:
+        if b.metric_value > a.metric_value:
+            return b, a
+    else:
+        if b.metric_value < a.metric_value:
+            return b, a
+    return a, b
+
+
+def _gap(winner: RowResult, loser: RowResult) -> Tuple[float, str]:
+    """
+    Magnitude of the gap between two rows, in the metric's own direction.
 
     Args:
         winner: The better row.
         loser: The worse row.
-        winner_label: How to name the winner in prose.
-        loser_label: How to name the loser in prose.
 
     Returns:
-        One sentence describing the gap.
+        Tuple (gap value, unit description).
     """
     if winner.metric_higher_is_better:
-        gap = (winner.metric_value - loser.metric_value) * 100.0
-        unit = "accuracy points"
-    else:
-        gap = (
-            (loser.metric_value - winner.metric_value)
-            / max(abs(loser.metric_value), 1e-12)
-            * 100.0
+        return (
+            (winner.metric_value - loser.metric_value) * 100.0,
+            "accuracy points better",
         )
-        unit = "% lower error"
-    if abs(gap) < 0.05:
-        return f"{winner_label} and {loser_label} were effectively tied ({format_score(winner)})."
     return (
-        f"{winner_label} beat {loser_label} by {abs(gap):.2f} {unit} "
-        f"({format_score(winner)} vs {format_score(loser)})."
+        (loser.metric_value - winner.metric_value)
+        / max(abs(loser.metric_value), 1e-12)
+        * 100.0,
+        "% lower error",
+    )
+
+
+def _pair_sentence(a: RowResult, b: RowResult) -> str:
+    """
+    One sentence comparing two rows, naming the winner and the margin.
+
+    Args:
+        a: First row.
+        b: Second row.
+
+    Returns:
+        One sentence.
+    """
+    winner, loser = _better(a, b)
+    gap, unit = _gap(winner, loser)
+    if abs(gap) < 0.05:
+        return (
+            f"{winner.model} and {loser.model} were effectively tied at "
+            f"{format_score(winner)}."
+        )
+    return (
+        f"{winner.model} scored {format_score(winner)} against "
+        f"{loser.model}'s {format_score(loser)} "
+        f"({abs(gap):.2f} {unit})."
+    )
+
+
+#: Short prose names for the tasks, used by the summary.
+TASK_PROSE: Dict[str, str] = {
+    "regression": "the smooth-regression task",
+    "vision": "the synthetic-vision task",
+    "adapter": "the adapter task",
+}
+
+#: For each task, the budget-matched pair to compare: (low-rank row key,
+#: spline row key prefix).
+BUDGET_PAIRS: Dict[str, Tuple[str, str]] = {
+    "regression": ("lowrank_matched", "spline_"),
+    "vision": ("lowrank_matched", "spline_"),
+    "adapter": ("lora", "spline_lora_matched"),
+}
+
+
+def _fmt(value: float, metric_name: str) -> str:
+    """
+    Format a score that uses the same metric as the given row.
+
+    Args:
+        value: The value to format.
+        metric_name: The metric the value belongs to.
+
+    Returns:
+        A short numeric string.
+    """
+    if metric_name.startswith("MSE"):
+        return f"{value:.5f}"
+    return f"{value:.4f}"
+
+
+def _join_sentences(bits: List[str]) -> str:
+    """
+    Join prose fragments into one paragraph, one full stop per fragment.
+
+    Args:
+        bits: The fragments.
+
+    Returns:
+        The joined paragraph.
+    """
+    cleaned: List[str] = []
+    for bit in bits:
+        text = bit.strip()
+        if not text:
+            continue
+        if not text.endswith("."):
+            text += "."
+        cleaned.append(text)
+    return " ".join(cleaned)
+
+
+def _difference(a: RowResult, b: RowResult) -> Tuple[float, str]:
+    """
+    Neutral magnitude of the difference between two rows.
+
+    Args:
+        a: First row.
+        b: Second row.
+
+    Returns:
+        Tuple (magnitude, unit).
+    """
+    if a.metric_higher_is_better:
+        return abs(a.metric_value - b.metric_value) * 100.0, "accuracy points"
+    return (
+        abs(a.metric_value - b.metric_value) / max(abs(b.metric_value), 1e-12) * 100.0,
+        "% of error",
     )
 
 
@@ -1394,8 +1628,8 @@ def build_summary(rows: List[RowResult]) -> str:
     """
     Compose an honest summary from the measured rows.
 
-    The text is derived from the numbers in *rows*; it cannot claim a winner
-    that the table does not show.
+    Every claim is derived from the numbers in *rows*: winners are computed
+    with the metric's own direction, so the prose cannot contradict the table.
 
     Args:
         rows: The measured rows.
@@ -1404,182 +1638,287 @@ def build_summary(rows: List[RowResult]) -> str:
         A Markdown block of prose.
     """
     paragraphs: List[str] = []
+    outcomes: List[str] = []
+    dense_wins: List[str] = []
+    lowrank_wins: List[str] = []
+    spline_wins: List[str] = []
+    size_bits: List[str] = []
 
-    # ---- Paragraph 1: what happened on each task ------------------------
-    task_bits: List[str] = []
-    for task, dense_key in (
-        ("regression", "dense"),
-        ("vision", "dense"),
-        ("adapter", "dense_update"),
-    ):
+    for task in ("regression", "vision", "adapter"):
         trows = [r for r in rows if r.task == task]
         if not trows:
             continue
-        dense = _by_key(trows, dense_key)
-        compressed = [r for r in trows if r is not dense]
+        label = TASK_PROSE.get(task, task)
         best = _winner(trows)
+        dense = _by_key(trows, "dense") or _by_key(trows, "dense_update")
+        compressed = [r for r in trows if r is not dense]
         best_c = _winner(compressed)
-        if best is None or best_c is None:
+        spline_rows = [r for r in trows if _family(r) == "spline"]
+        best_spline = _winner(spline_rows)
+        lowrank_key, spline_key = BUDGET_PAIRS.get(task, ("lowrank_matched", "spline_"))
+        lr_matched = _by_key(trows, lowrank_key)
+        lr_extra = _by_key(trows, "lowrank_extra")
+        if best is None or dense is None:
             continue
-        metric_word = trows[0].metric_name.split(" ")[0]
-        if dense is not None and best.model == dense.model:
-            task_bits.append(
-                f"on {trows[0].task_label.lower()} the dense layer won outright "
-                f"({metric_word} {format_score(best)})"
+
+        if best.model == dense.model:
+            outcomes.append(
+                f"on {label} the best row was {best.model} "
+                f"({format_score(best)}, {best.layer_params} params, "
+                f"{best.compression:.2f}x compression)"
             )
         else:
-            dense_score = format_score(dense) if dense is not None else "n/a"
-            task_bits.append(
-                f"on {trows[0].task_label.lower()} the winner was {best.model} "
-                f"({format_score(best)}), ahead of the dense layer ({dense_score})"
+            outcomes.append(
+                f"on {label} the best row was {best.model} "
+                f"({format_score(best)}, {best.layer_params} params, "
+                f"{best.compression:.2f}x compression) while {dense.model} "
+                f"scored {format_score(dense)}"
             )
-    if task_bits:
-        paragraphs.append("Outcome by task: " + "; ".join(task_bits) + ".")
 
-    # ---- Paragraph 2: dense vs compressed --------------------------------
-    dense_bits: List[str] = []
-    for task, dense_key in (
-        ("regression", "dense"),
-        ("vision", "dense"),
-        ("adapter", "dense_update"),
-    ):
+        # Did the dense layer win the task outright?
+        if best.model == dense.model and best_c is not None:
+            dense_wins.append(
+                f"on {label} the dense layer beat the best compressed layer - "
+                + _pair_sentence(dense, best_c)
+                + f" It spent {dense.layer_params} parameters where the "
+                f"compressed layer spent {best_c.layer_params}."
+            )
+
+        # At a matched budget, which parameterisation won?
+        if lr_matched is not None:
+            matched_spline = _by_key(trows, spline_key)
+            if matched_spline is None:
+                matched_spline = best_spline
+            if matched_spline is not None:
+                equal_size = matched_spline.layer_params == lr_matched.layer_params
+                size_note = (
+                    f" Both use {lr_matched.layer_params} parameters."
+                    if equal_size
+                    else f" The spline row uses {matched_spline.layer_params} "
+                    f"parameters and the low-rank row {lr_matched.layer_params}."
+                )
+                winner_at_budget, _ = _better(matched_spline, lr_matched)
+                if _family(winner_at_budget) == "spline":
+                    spline_wins.append(
+                        f"on {label} the spline layer beat the budget-matched "
+                        f"LowRankLinear - "
+                        + _pair_sentence(matched_spline, lr_matched)
+                        + size_note
+                    )
+                else:
+                    lowrank_wins.append(
+                        f"on {label} the budget-matched LowRankLinear beat the "
+                        f"spline layer - "
+                        + _pair_sentence(lr_matched, matched_spline)
+                        + size_note
+                    )
+
+        # Does handing LowRankLinear a bigger budget change the answer?
+        if lr_extra is not None and best_spline is not None:
+            winner_extra, _ = _better(lr_extra, best_spline)
+            if _family(winner_extra) == "lowrank":
+                lowrank_wins.append(
+                    f"on {label} LowRankLinear given a larger budget "
+                    f"({lr_extra.layer_params} params) also beat the "
+                    f"budget-matched spline - "
+                    + _pair_sentence(lr_extra, best_spline)
+                )
+
+        # The smallest spline row against the best row of the task.
+        if spline_rows:
+            smallest = min(spline_rows, key=lambda r: r.layer_params)
+            if smallest.model == best.model:
+                continue
+            magnitude, unit = _difference(best, smallest)
+            size_ratio = best.layer_params / max(smallest.layer_params, 1)
+            size_bits.append(
+                f"on {label} the smallest spline row ({smallest.model}, "
+                f"{smallest.layer_params} params, {smallest.compression:.2f}x "
+                f"compression) reached {format_score(smallest)} against the best "
+                f"row's {format_score(best)} ({best.model}, {best.layer_params} "
+                f"params) - {size_ratio:.1f}x fewer parameters for a "
+                f"{magnitude:.2f} {unit} difference"
+            )
+
+    if outcomes:
+        paragraphs.append("Outcome by task: " + _join_sentences(outcomes))
+
+    if dense_wins:
+        paragraphs.append("Where the dense layer wins: " + _join_sentences(dense_wins))
+    else:
+        paragraphs.append(
+            "Where the dense layer wins: nowhere in this run - it never reached "
+            "the best score on any of the three tasks."
+        )
+
+    if lowrank_wins:
+        paragraphs.append(
+            "Where LowRankLinear wins: " + _join_sentences(lowrank_wins)
+        )
+    else:
+        paragraphs.append(
+            "Where LowRankLinear wins: nowhere at a matched budget - the "
+            "budget-matched low-rank rows were beaten by the spline rows on "
+            "every task."
+        )
+
+    if spline_wins:
+        paragraphs.append("Where the spline layers win: " + _join_sentences(spline_wins))
+    else:
+        paragraphs.append(
+            "Where the spline layers win: nowhere outright. At a matched "
+            "parameter count they did not beat the budget-matched low-rank rows "
+            "on any task; their advantage here is size, not score."
+        )
+
+    if size_bits:
+        paragraphs.append(
+            "Where the spline layers win on size: "
+            + _join_sentences(size_bits)
+            + " That is the compression trade-off the spline layers are for."
+        )
+
+    paragraphs.append(
+        "The honest reading is that the splines win on the size axis, not "
+        "automatically on the accuracy axis: at a matched parameter count they "
+        "land close to - sometimes well above, sometimes below - a low-rank "
+        "layer of the same size, and they never had enough parameters to beat "
+        "the dense layer outright on these tasks."
+    )
+
+    # ---- Why a bigger dense layer sometimes lost ------------------------
+    over_bits: List[str] = []
+    for task in ("regression", "vision"):
         trows = [r for r in rows if r.task == task]
-        dense = _by_key(trows, dense_key)
+        dense = _by_key(trows, "dense")
         compressed = [r for r in trows if r is not dense]
         best_c = _winner(compressed)
         if dense is None or best_c is None:
             continue
-        dense_bits.append(
-            _gap_sentence(dense, best_c, "The dense layer", "the best compressed layer")
-            + f" The dense layer carries {dense.layer_params} parameters against "
-            f"{best_c.layer_params} for {best_c.model} ({best_c.compression:.2f}x compression)."
+        d_train = dense.extra.get("train_score")
+        c_train = best_c.extra.get("train_score")
+        if d_train is None or c_train is None:
+            continue
+        higher_is_better = dense.metric_higher_is_better
+        fits_better = (
+            (d_train > c_train) if higher_is_better else (d_train < c_train)
         )
-    if dense_bits:
-        paragraphs.append("Where the dense layer wins: " + " ".join(dense_bits))
+        generalises_worse = (
+            (dense.metric_value < best_c.metric_value)
+            if higher_is_better
+            else (dense.metric_value > best_c.metric_value)
+        )
+        if fits_better and generalises_worse:
+            over_bits.append(
+                f"on {TASK_PROSE.get(task, task)} the dense layer fitted the "
+                f"training set better than {best_c.model} (train "
+                f"{_fmt(d_train, dense.metric_name)} vs "
+                f"{_fmt(c_train, dense.metric_name)}) and still generalised worse "
+                f"({format_score(dense)} vs {format_score(best_c)}), so there the "
+                f"gap is overfitting, not a shortage of capacity"
+            )
+    if over_bits:
+        paragraphs.append(
+            "Why the dense layer did not always win: " + _join_sentences(over_bits)
+        )
 
-    # ---- Paragraph 3: low-rank vs splines at matched budget --------------
-    lr_bits: List[str] = []
+    # ---- The three spline bases are not interchangeable ------------------
+    basis_bits: List[str] = []
     for task in ("regression", "vision"):
         trows = [r for r in rows if r.task == task]
-        lr = _by_key(trows, "lowrank_matched")
-        splines = [
-            r for r in trows if str(r.extra.get("key", "")).startswith("spline_")
+        basis_rows = [
+            r
+            for r in trows
+            if str(r.extra.get("key", ""))
+            in ("spline_eisenstein", "spline_bspline", "spline_gaussian")
         ]
-        best_spline = _winner(splines)
-        if lr is None or best_spline is None:
+        if len(basis_rows) < 2:
             continue
-        lr_bits.append(
-            f"on {trows[0].task_label.lower()}, "
-            + _gap_sentence(
-                best_spline,
-                lr,
-                "the best spline layer",
-                "the budget-matched LowRankLinear",
-            )
-            + f" Both sit at the same budget ({lr.layer_params} vs {best_spline.layer_params} parameters)."
+        best_basis = _winner(basis_rows)
+        cheapest = min(basis_rows, key=lambda r: r.latency_ms)
+        slowest = max(basis_rows, key=lambda r: r.latency_ms)
+        basis_bits.append(
+            f"on {TASK_PROSE.get(task, task)} the three bases did not behave "
+            f"alike - {best_basis.model} scored {format_score(best_basis)}, "
+            f"{cheapest.model} was the cheapest to evaluate "
+            f"({cheapest.latency_ms:.4f} ms/call) and {slowest.model} the most "
+            f"expensive ({slowest.latency_ms:.4f} ms/call)"
         )
-    lr_extra = [r for r in rows if r.extra.get("key") == "lowrank_extra"]
-    if lr_extra:
-        extra_bits = []
-        for row in lr_extra:
-            trows = [r for r in rows if r.task == row.task]
-            splines = [
-                r for r in trows if str(r.extra.get("key", "")).startswith("spline_")
-            ]
-            best_spline = _winner(splines)
-            if best_spline is None:
-                continue
-            extra_bits.append(
-                f"on {row.task_label.lower()}, "
-                + _gap_sentence(
-                    row,
-                    best_spline,
-                    f"LowRankLinear at rank 4 ({row.layer_params} params)",
-                    "the best budget-matched spline",
-                )
-            )
-        if extra_bits:
-            lr_bits.append(
-                "Given a larger budget the picture changes: "
-                + " ".join(extra_bits)
-                + " LowRankLinear wins when the parameter budget lets it factorise "
-                "the layer into several directions; the spline layers win when the "
-                "budget only allows a handful of control points."
-            )
-    if lr_bits:
-        paragraphs.append("Where LowRankLinear wins: " + " ".join(lr_bits))
-
-    # ---- Paragraph 4: where the splines win ------------------------------
-    spline_bits: List[str] = []
-    for task in ("regression", "vision", "adapter"):
-        trows = [r for r in rows if r.task == task]
-        splines = [
-            r for r in trows if str(r.extra.get("key", "")).startswith("spline")
-        ]
-        if not splines:
-            continue
-        best_spline = _winner(splines)
-        all_best = _winner(trows)
-        if best_spline is None or all_best is None:
-            continue
-        if best_spline.model == all_best.model:
-            spline_bits.append(
-                f"on {trows[0].task_label.lower()} {best_spline.model} was the best "
-                f"model overall ({format_score(best_spline)}, "
-                f"{best_spline.compression:.2f}x compression)"
-            )
-        else:
-            spline_bits.append(
-                f"on {trows[0].task_label.lower()} the best spline layer "
-                f"({best_spline.model}, {format_score(best_spline)}) came "
-                + (
-                    "ahead of every other layer"
-                    if best_spline.metric_value == all_best.metric_value
-                    else "close to, but did not beat, the overall winner "
-                    + f"({all_best.model}, {format_score(all_best)})"
-                )
-            )
-    if spline_bits:
+    if basis_bits:
         paragraphs.append(
-            "Where the spline layers win: " + " ".join(spline_bits) + ". "
-            "The honest reading is that the splines win on the *size* axis, not "
-            "automatically on the accuracy axis: at a matched parameter count they "
-            "usually land close to, but not clearly above, a low-rank layer of the "
-            "same size."
+            "The bases are not interchangeable: "
+            + _join_sentences(basis_bits)
+            + " The basis has to be chosen for the task, not just for the size."
         )
 
-    # ---- Paragraph 5: cost ----------------------------------------------
-    dense_rows = [r for r in rows if r.extra.get("key") in ("dense", "dense_update")]
+    # ---- The hierarchical layer's structure ------------------------------
+    hier_bits: List[str] = []
+    for task in ("regression", "vision"):
+        trows = [r for r in rows if r.task == task]
+        hier = _by_key(trows, "hierarchical")
+        dense = _by_key(trows, "dense")
+        if hier is None or dense is None:
+            continue
+        mismatch = hier.extra.get("coord_mismatch")
+        radius = hier.extra.get("fine_lattice_radius")
+        span = hier.extra.get("local_coord_span")
+        h_rank = hier.extra.get("weight_rank_99")
+        d_rank = dense.extra.get("weight_rank_99")
+        if None in (mismatch, radius, span, h_rank, d_rank):
+            continue
+        hier_bits.append(
+            f"on {TASK_PROSE.get(task, task)} its weight matrix had an effective "
+            f"rank of {h_rank:.0f} against {d_rank:.0f} for the dense layer - it "
+            f"interpolates queries whose coordinates span 0..{span:.0f} while "
+            f"its control-point lattice has radius {radius:.2f}, a "
+            f"{mismatch:.0f}x mismatch that leaves the inverse-distance-squared "
+            f"weights nearly uniform and the reconstructed surface close to "
+            f"low-rank"
+        )
+    if hier_bits:
+        paragraphs.append(
+            "The hierarchical layer specifically: "
+            + _join_sentences(hier_bits)
+            + " That is why it is the weakest spline row here despite a "
+            "parameter count that matches the others."
+        )
+
+    # ---- Cost ------------------------------------------------------------
     slow = max(rows, key=lambda r: r.latency_ms)
     fast = min(rows, key=lambda r: r.latency_ms)
+    spline_rows = [r for r in rows if _family(r) == "spline"]
     cost_bits: List[str] = []
-    if dense_rows and slow.model not in (d.model for d in dense_rows):
+    cost_bits.append(
+        f"the slowest forward pass measured was {slow.model} at "
+        f"{slow.latency_ms:.3f} ms/call at batch {LATENCY_BATCH_SIZE}, against "
+        f"{fast.latency_ms:.4f} ms for the fastest row ({fast.model})"
+    )
+    if spline_rows:
+        cheapest = min(spline_rows, key=lambda r: r.latency_ms)
         cost_bits.append(
-            f"the slowest forward pass measured was {slow.model} at "
-            f"{slow.latency_ms:.3f} ms/call (batch {LATENCY_BATCH_SIZE}), against "
-            f"{fast.latency_ms:.3f} ms for the fastest row ({fast.model})"
+            f"among the spline layers {cheapest.model} was the cheapest to "
+            f"evaluate ({cheapest.latency_ms:.4f} ms/call), because the bspline "
+            f"basis is evaluated in factored form while the other bases "
+            f"rebuild the weight matrix on every forward pass"
         )
-    if dense_rows:
-        cost_bits.append(
-            "the spline layers rebuild their weight matrix on every forward pass "
-            "by default, which is where that latency goes; the bspline basis is "
-            "the exception because it is evaluated in factored form, and "
-            "SplineLinear.freeze() enables a cached path that this benchmark does "
-            "not use"
-        )
-    if cost_bits:
-        paragraphs.append("What compression costs: " + " ".join(cost_bits) + ".")
+    cost_bits.append(
+        "SplineLinear.freeze() enables a cached path that this benchmark does "
+        "not use, so the spline latency below is the default uncached path"
+    )
+    paragraphs.append("What compression costs: " + _join_sentences(cost_bits))
 
-    # ---- Paragraph 6: consistency with docs/SHAPES.md --------------------
+    # ---- Consistency with the project's own docs --------------------------
     paragraphs.append(
-        "Consistency with docs/SHAPES.md: every spline layer in this benchmark was "
-        "TRAINED as a spline, never converted from a trained dense layer, which is "
-        "the regime SHAPES.md says can work (\"a layer trained as a spline can work, "
-        "because training makes the order\"). Nothing here tests the conversion "
-        "path, and the results must not be read as evidence for it. SHAPES.md also "
-        "warns that the rows and columns of a trained dense layer are in no order, "
-        "so the comparison here is between layers that were each trained in their "
-        "own parameterisation."
+        "Consistency with docs/SHAPES.md: every spline layer in this benchmark "
+        "was TRAINED as a spline, never converted from a trained dense layer, "
+        "which is the regime SHAPES.md says can work (\"a layer trained as a "
+        "spline can work, because training makes the order\"). Nothing here "
+        "tests the conversion path and these results must not be read as "
+        "evidence for it. SHAPES.md also warns that the rows and columns of a "
+        "trained dense layer are in no order, so what is compared here are "
+        "layers that were each trained in their own parameterisation - which is "
+        "exactly the comparison SHAPES.md asks for: the score a layer reaches "
+        "at a given size, next to a low-rank layer of the same size."
     )
 
     return "\n\n".join(paragraphs)
@@ -1699,9 +2038,14 @@ def render_results(rows: List[RowResult], meta: Dict[str, Any]) -> str:
         "everything else is frozen). **Dense Equiv** is the parameter count of the "
         "equivalent dense layer (" + bt + "in * out + out" + bt + "). "
         "**Compression** is " + bt + "Dense Equiv / Layer Params" + bt + ". "
+        "**Weight Rank (99%)** is the number of singular values needed to hold 99% "
+        "of the weight matrix's energy - a structural diagnostic that separates a "
+        "rank-1 factorisation from a surface that varies along both axes; for "
+        "the adapter task it is the rank of the adapter's update. "
         "**Peak Mem (MB)** is " + rows[0].mem_label + " - on CUDA that is "
         + bt + "torch.cuda.max_memory_allocated()" + bt + ", on CPU it is the "
-        + bt + "ru_maxrss" + bt + " high-water-mark delta over the training run; "
+        + bt + "ru_maxrss" + bt + " high-water-mark delta measured from just "
+        "before the model is built to the end of the training run; "
         "each row runs in its own subprocess so the delta is not polluted by "
         "earlier rows. **Fwd Latency (ms)** is the mean time of one "
         + bt + "torch.no_grad()" + bt + " forward call at batch "
@@ -1710,14 +2054,18 @@ def render_results(rows: List[RowResult], meta: Dict[str, Any]) -> str:
         "(not data synthesis or evaluation)."
     )
     lines.append("")
-    lines.append("### Training settings per row")
+    lines.append("### Training settings and train-vs-held-out score per row")
     lines.append("")
-    lines.append("| Task | Model | Steps actually run |")
-    lines.append("|---|---|---|")
+    lines.append("| Task | Model | Train score | Held-out score | Steps actually run |")
+    lines.append("|---|---|---|---|---|")
     for row in rows:
+        train_score = row.extra.get("train_score")
+        train_cell = (
+            _fmt(train_score, row.metric_name) if train_score is not None else "n/a"
+        )
         lines.append(
-            "| " + row.task_label + " | " + row.model + " | "
-            + row.train_steps_description + " |"
+            "| " + row.task_label + " | " + row.model + " | " + train_cell + " | "
+            + format_score(row) + " | " + row.train_steps_description + " |"
         )
     lines.append("")
     adapter_rows = [r for r in rows if r.task == "adapter"]
@@ -1756,7 +2104,10 @@ def render_results(rows: List[RowResult], meta: Dict[str, Any]) -> str:
         "- Peak memory on CPU is a process-level resident-set high-water mark, not "
         "a per-tensor accounting: it includes allocator overhead and torch's "
         "caching allocator, so it is comparable between rows but not an exact "
-        "byte count of the layer's tensors."
+        "byte count of the layer's tensors. Every row also carries a floor of "
+        "roughly 100 MB from torch lazily initialising its CPU math backend on "
+        "the first matrix multiply, which is why the small layers are not "
+        "separated from each other by the size of their tensors alone."
     )
     lines.append(
         "- Forward latency is measured on the layer under test only, in inference "

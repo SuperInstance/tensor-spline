@@ -203,8 +203,39 @@ python benchmarks/run_benchmarks.py           # the full run
 python benchmarks/run_benchmarks.py --quick   # a fast smoke run
 ```
 
-The numbers there are measurements, not claims: the script prints where the
-dense layer wins, where the low-rank layer wins, and where the splines win.
+Every number in that table was measured by the script, not estimated. The
+headline rows:
+
+| Task | Model | Params | Score | Against the dense layer |
+|---|---|---|---|---|
+| Smooth regression (MSE, lower is better) | Dense `nn.Linear` | 4160 | 0.00447 | — |
+| | `LowRankLinear`, rank 1 | 192 | 0.00269 | better |
+| | `SplineLinear`, eisenstein, 128 points | 192 | 0.00282 | better |
+| | `SplineLinear`, bspline, 128 points | 192 | 0.00301 | better |
+| Synthetic vision (accuracy, higher is better) | Dense `nn.Linear` | 16448 | 0.8440 | — |
+| | `LowRankLinear`, rank 4 | 1344 | 0.8550 | +1.1 points |
+| | `SplineLinear`, eisenstein, 320 points | 384 | 0.8030 | −4.1 points, 42.8× fewer parameters |
+| | `SplineLinear`, bspline, 320 points | 384 | 0.4720 | −37.2 points |
+| Transformer adapter (accuracy, higher is better) | Dense update | 1176 | 0.6933 | — |
+| | Plain LoRA, rank 4 | 288 | 0.7133 | +2.0 points |
+| | `SplineLoRA`, 288 points | 288 | 0.6833 | −1.0 point |
+| | `SplineLoRA`, 16 points | 16 | 0.6867 | −0.7 points, 73.5× fewer parameters |
+
+The honest reading: the splines win on the **size** axis, not automatically on
+the accuracy axis. At a matched parameter count they land close to a low-rank
+layer of the same size — sometimes well above it (the eisenstein spline beat
+the matched low-rank layer by 34.6 accuracy points on the vision task),
+sometimes below. The basis matters more than the parameter count: the same
+budget scores 0.8030 with eisenstein and 0.4720 with bspline on the vision
+task. And every layer in that table was *trained* as a spline — nothing there
+tests converting a trained dense layer, which is what
+[`docs/SHAPES.md`](docs/SHAPES.md) says does not work.
+
+Compression is not free in time. The eisenstein basis rebuilds its weight
+matrix on every forward pass (about 17.6 ms per call at batch 64, against
+0.006 ms for the low-rank layer); `freeze()` caches it. The full table — seeds, machine,
+training settings, per-row caveats — is in
+[`benchmarks/RESULTS.md`](benchmarks/RESULTS.md).
 
 ## The Eisenstein lattice
 

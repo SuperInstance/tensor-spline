@@ -84,6 +84,13 @@ useful on pretrained models.
   and the build artefacts are untracked.
 - The `pyproject.toml` excluded `tests*`, which did not match
   `tensor_spline.tests`, so the test package was shipped in the wheel.
+- `EisensteinLattice.nearest_k` only accepted a tensor, so the example in the
+  README raised `AttributeError` on a plain list. It now takes any sequence of
+  two coordinates and rejects anything else with a clear error.
+- The README examples were not runnable: the quickstart assigned the result of
+  `inject_spline` back to the model, but that call edits the model in place
+  and returns an injection map. A new test now executes every Python block in
+  the README, so the documentation is checked instead of trusted.
 
 ### Honest boundaries
 
